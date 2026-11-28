@@ -14,6 +14,11 @@ import pytz
 
 from agent import run_quant_agent
 from tools import get_stock_metrics, get_stock_history, get_news
+from quant_engine import (
+    compute_returns,
+    compute_portfolio_metrics,
+    compute_correlation_matrix,
+)
 
 
 st.set_page_config(
@@ -60,14 +65,17 @@ st.markdown("""
     """, unsafe_allow_html=True)
 
 
-def _market_status() -> str:
-   
-    et = pytz.timezone("US/Eastern")
-    now_et = datetime.now(et)
-    market_open  = dtime(9, 30)  
-    market_close = dtime(16, 0)   
+def _now_et() -> datetime:
+    return datetime.now(pytz.timezone("US/Eastern"))
+
+
+def _market_status(now_et: datetime | None = None) -> str:
+    if now_et is None:
+        now_et = _now_et()
+    market_open  = dtime(9, 30)
+    market_close = dtime(16, 0)
     is_open = (
-        now_et.weekday() < 5 and          
+        now_et.weekday() < 5 and
         market_open <= now_et.time() < market_close
     )
     return "OPEN" if is_open else "CLOSED"
@@ -88,6 +96,29 @@ with st.sidebar:
         value="3mo",
     )
 
+    sidebar_tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
+    raw_weights: dict[str, float] = {}
+    if sidebar_tickers:
+        with st.expander("⚖️ Portfolio Weights", expanded=True):
+            default_w = round(100.0 / len(sidebar_tickers), 2)
+            for t in sidebar_tickers:
+                raw_weights[t] = st.number_input(
+                    f"{t} weight",
+                    min_value=0.0,
+                    max_value=1000.0,
+                    value=default_w,
+                    step=5.0,
+                    key=f"weight_{t}",
+                )
+            total_w = sum(raw_weights.values())
+            if total_w > 0:
+                eff_str = " · ".join(
+                    f"{t} {w / total_w * 100:.1f}%" for t, w in raw_weights.items()
+                )
+                st.caption(f"Normalized: {eff_str}")
+            else:
+                st.caption("All weights 0 — defaulting to equal weights.")
+
     st.markdown("---")
     analyze_btn = st.button("⚡ EXECUTE ANALYSIS", use_container_width=True, type="primary")
 
@@ -103,11 +134,12 @@ with st.sidebar:
 col_h1, col_h2 = st.columns([2, 1])
 with col_h1:
     st.markdown('<p class="header-text">QuantInsight Pro</p>', unsafe_allow_html=True)
-    
-    mkt_status = _market_status()
+
+    now_et = _now_et()
+    mkt_status = _market_status(now_et)
     mkt_color  = "#00ff88" if mkt_status == "OPEN" else "#ff4b4b"
     st.markdown(
-        f"**Session:** `{datetime.now().strftime('%Y-%m-%d %H:%M')}` &nbsp;|&nbsp; "
+        f"**Session:** `{now_et.strftime('%Y-%m-%d %H:%M')} ET` &nbsp;|&nbsp; "
         f"**Market:** <span style='color:{mkt_color};font-weight:bold;'>{mkt_status}</span>",
         unsafe_allow_html=True,
     )
@@ -197,8 +229,8 @@ if "results_df" in st.session_state:
     m3.metric("Aggregate Risk",  f"{avg_risk:.1f}%")
     m4.metric("Engine Latency",  f"{latency:.1f}s")   # QW-3: real value
 
-    tab_market, tab_tech, tab_ai = st.tabs(
-        ["📈 Market View", "📉 Technical Terminal", "🤖 AI Quant Reasoning"]
+    tab_market, tab_tech, tab_ai, tab_risk = st.tabs(
+        ["📈 Market View", "📉 Technical Terminal", "🤖 AI Quant Reasoning", "📊 Portfolio Risk"]
     )
 
     with tab_market:
@@ -329,6 +361,132 @@ if "results_df" in st.session_state:
                     )
                 else:
                     st.info("No AI reasoning available.")
+
+    with tab_risk:
+        st.markdown("**Portfolio Risk & Benchmark Analytics**")
+        prices_dict = {}
+        for ticker in df["Ticker"]:
+            hist = get_stock_history(ticker, period=cached_tf)
+            if not hist.empty and "Close" in hist.columns:
+                prices_dict[ticker] = hist["Close"]
+
+        if not prices_dict:
+            st.warning("Insufficient historical price data to compute portfolio risk metrics.")
+        else:
+            prices_df = pd.DataFrame(prices_dict)
+            returns_df = compute_returns(prices_df)
+
+            spy_hist = get_stock_history("SPY", period=cached_tf)
+            spy_returns = None
+            if not spy_hist.empty and "Close" in spy_hist.columns:
+                spy_ret_df = compute_returns(spy_hist[["Close"]])
+                if not spy_ret_df.empty:
+                    spy_returns = spy_ret_df["Close"]
+
+            if returns_df.empty:
+                st.warning("Not enough overlapping trading days to compute portfolio returns.")
+            else:
+                active_weights = {
+                    t: raw_weights.get(t, 1.0) for t in returns_df.columns
+                }
+                if sum(active_weights.values()) <= 0:
+                    active_weights = {t: 1.0 for t in returns_df.columns}
+
+                metrics = compute_portfolio_metrics(
+                    returns_df,
+                    active_weights,
+                    benchmark_returns=spy_returns,
+                )
+
+                if metrics["warning"]:
+                    st.warning(metrics["warning"])
+
+                eff_str = " · ".join(
+                    f"{t}: {w * 100:.1f}%" for t, w in metrics["effective_weights"].items()
+                )
+                st.caption(
+                    f"Effective Weights: {eff_str} | "
+                    f"Ann. Return: {metrics['annualized_return'] * 100:.2f}% | "
+                    f"Ann. Vol: {metrics['annualized_vol'] * 100:.2f}% | "
+                    f"Trading Days: {metrics['trading_days']}"
+                )
+
+                k1, k2, k3, k4, k5 = st.columns(5)
+                k1.metric("Sharpe Ratio", f"{metrics['sharpe_ratio']:.2f}")
+                k2.metric("Sortino Ratio", f"{metrics['sortino_ratio']:.2f}")
+                k3.metric("Max Drawdown", f"{metrics['max_drawdown'] * 100:.2f}%")
+                k4.metric(
+                    "Beta (vs SPY)",
+                    f"{metrics['beta']:.2f}" if metrics["beta"] is not None else "N/A",
+                )
+                k5.metric("95% Historical VaR", f"{metrics['var_95'] * 100:.2f}%")
+
+                col_cum, col_dd = st.columns(2)
+                with col_cum:
+                    fig_cum = go.Figure()
+                    port_cum = metrics["cumulative_returns"] * 100
+                    fig_cum.add_trace(go.Scatter(
+                        x=port_cum.index,
+                        y=port_cum.values,
+                        mode="lines",
+                        name="Portfolio",
+                        line=dict(color="#00d4ff", width=2),
+                    ))
+                    if metrics["benchmark_cumulative_returns"] is not None:
+                        bench_cum = metrics["benchmark_cumulative_returns"] * 100
+                        fig_cum.add_trace(go.Scatter(
+                            x=bench_cum.index,
+                            y=bench_cum.values,
+                            mode="lines",
+                            name="SPY",
+                            line=dict(color="#ffaa00", width=2, dash="dot"),
+                        ))
+                    fig_cum.update_layout(
+                        title="Cumulative Return: Portfolio vs SPY (%)",
+                        template="plotly_dark",
+                        height=360,
+                        margin=dict(t=40, b=10, l=10, r=10),
+                        yaxis_title="Return (%)",
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+                    )
+                    st.plotly_chart(fig_cum, use_container_width=True)
+
+                with col_dd:
+                    dd_pct = metrics["drawdown_series"] * 100
+                    fig_dd = go.Figure()
+                    fig_dd.add_trace(go.Scatter(
+                        x=dd_pct.index,
+                        y=dd_pct.values,
+                        mode="lines",
+                        fill="tozeroy",
+                        name="Drawdown",
+                        line=dict(color="#ff4b4b", width=1.5),
+                        fillcolor="rgba(255, 75, 75, 0.25)",
+                    ))
+                    fig_dd.update_layout(
+                        title="Underwater Drawdown (%)",
+                        template="plotly_dark",
+                        height=360,
+                        margin=dict(t=40, b=10, l=10, r=10),
+                        yaxis_title="Drawdown (%)",
+                    )
+                    st.plotly_chart(fig_dd, use_container_width=True)
+
+                corr_df = compute_correlation_matrix(returns_df)
+                fig_corr = px.imshow(
+                    corr_df,
+                    text_auto=".2f",
+                    color_continuous_scale="RdBu_r",
+                    zmin=-1,
+                    zmax=1,
+                    title="Asset Return Correlation Matrix",
+                )
+                fig_corr.update_layout(
+                    template="plotly_dark",
+                    height=380,
+                    margin=dict(t=40, b=10, l=10, r=10),
+                )
+                st.plotly_chart(fig_corr, use_container_width=True)
 
 else:
     
