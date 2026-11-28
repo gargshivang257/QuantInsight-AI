@@ -1,5 +1,3 @@
-# QuantInsight-AI — pinned dependencies (QW-7)
-# Regenerated 2026-11-29. Run `pip install -r requirements.txt` to replicate.
 
 streamlit==1.56.0
 yfinance==1.2.2
