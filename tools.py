@@ -1,10 +1,12 @@
+import os
+import xml.etree.ElementTree as ET
+
+import numpy as np
+import pandas as pd
+import requests
 import streamlit as st
 import yfinance as yf
-import pandas as pd
-import numpy as np
 from textblob import TextBlob
-import os
-import requests
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -72,63 +74,144 @@ def get_sentiment(text: str) -> dict:
         return {"error": str(e)}
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def get_news(ticker: str) -> str:
-   
-    api_key = os.getenv("NEWS_API_KEY")
-    if not api_key:
-        return ""
+def _parse_yfinance_news(raw_items: list, limit: int = 5) -> list[dict[str, str]]:
+    """Normalize yfinance .news items from both nested (content) and legacy flat schemas."""
+    if not raw_items:
+        return []
 
+    seen: set[str] = set()
+    parsed: list[dict[str, str]] = []
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+
+        content = item.get("content")
+        if isinstance(content, dict):
+            title = str(content.get("title") or "").strip()
+            canonical = content.get("canonicalUrl") or {}
+            click_through = content.get("clickThroughUrl") or {}
+            url = str(
+                (canonical.get("url") if isinstance(canonical, dict) else "")
+                or (click_through.get("url") if isinstance(click_through, dict) else "")
+                or ""
+            ).strip()
+            provider = content.get("provider") or {}
+            publisher = str(
+                provider.get("displayName") if isinstance(provider, dict) else ""
+            ).strip()
+        else:
+            title = str(item.get("title") or "").strip()
+            url = str(item.get("link") or item.get("url") or "").strip()
+            publisher = str(item.get("publisher") or "").strip()
+
+        if not title or title == "[Removed]":
+            continue
+
+        dedup_key = title.lower()
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        parsed.append({
+            "title": title,
+            "publisher": publisher or "Yahoo Finance",
+            "url": url,
+        })
+        if len(parsed) >= limit:
+            break
+
+    return parsed
+
+
+def _parse_rss_xml(xml_content: bytes | str, limit: int = 5, default_publisher: str = "Yahoo Finance") -> list[dict[str, str]]:
+    """Parse RSS 2.0 XML into a list of clean {title, publisher, url} dicts."""
+    if not xml_content:
+        return []
+
+    root = ET.fromstring(xml_content)
+    seen: set[str] = set()
+    parsed: list[dict[str, str]] = []
+
+    for item in root.findall(".//item"):
+        title_el = item.find("title")
+        link_el = item.find("link")
+        source_el = item.find("source")
+
+        title = (title_el.text or "").strip() if title_el is not None else ""
+        url = (link_el.text or "").strip() if link_el is not None else ""
+        publisher = (source_el.text or "").strip() if source_el is not None else ""
+
+        if publisher and title.endswith(f" - {publisher}"):
+            title = title[: -(len(publisher) + 3)].strip()
+
+        if not title or title == "[Removed]":
+            continue
+
+        dedup_key = title.lower()
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        parsed.append({
+            "title": title,
+            "publisher": publisher or default_publisher,
+            "url": url,
+        })
+        if len(parsed) >= limit:
+            break
+
+    return parsed
+
+
+def _fetch_rss_news(ticker: str, limit: int = 5) -> list[dict[str, str]]:
+    """Fallback RSS news fetcher (Yahoo Finance RSS, then Google News RSS)."""
+    sym = requests.utils.quote(ticker.strip().upper())
+    feeds = [
+        (
+            f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={sym}&region=US&lang=en-US",
+            "Yahoo Finance",
+        ),
+        (
+            f"https://news.google.com/rss/search?q={requests.utils.quote(ticker + ' stock')}&hl=en-US&gl=US&ceid=US:en",
+            "Google News",
+        ),
+    ]
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    for url, default_pub in feeds:
+        try:
+            resp = requests.get(url, timeout=8, headers=headers)
+            if resp.status_code != 200 or not resp.content:
+                continue
+            items = _parse_rss_xml(resp.content, limit=limit, default_publisher=default_pub)
+            if items:
+                return items
+        except Exception as e:
+            print(f"[_fetch_rss_news] Error for {ticker} ({default_pub}): {e}")
+
+    return []
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_news_items(ticker: str, limit: int = 5) -> list[dict[str, str]]:
+    """Fetch up to `limit` clean headlines (title, publisher, url) via yfinance -> RSS fallback."""
     try:
-        info = yf.Ticker(ticker).info
-        company_name = info.get("shortName", "") or info.get("longName", "") or ""
-        
-        company_short = company_name.split(",")[0].split(" Inc")[0].strip()
-    except Exception:
-        company_short = ""
-
-    query = f"{ticker} {company_short}".strip() if company_short else ticker
-    trusted_domains = "yahoo.com,bloomberg.com,reuters.com,cnbc.com,wsj.com,marketwatch.com"
-
-    url = (
-        f"https://newsapi.org/v2/everything"
-        f"?q={requests.utils.quote(query)}"
-        f"&language=en"
-        f"&domains={trusted_domains}"
-        f"&sortBy=publishedAt"
-        f"&apiKey={api_key}"
-    )
-
-    try:
-        response = requests.get(url, timeout=8).json()
-        articles = response.get("articles", [])
-
-        seen: set[str] = set()
-        headlines: list[str] = []
-        search_terms = {ticker.lower(), company_short.lower()} if company_short else {ticker.lower()}
-
-        for article in articles:
-            title = article.get("title", "") or ""
-            if not title or title == "[Removed]":
-                continue
-
-          
-            title_lower = title.lower()
-            if not any(term in title_lower for term in search_terms):
-                continue
-
-          
-            clean = title.rstrip(". ").strip()
-            if clean in seen:
-                continue
-            seen.add(clean)
-            headlines.append(clean)
-
-            if len(headlines) >= 3:
-                break
-
-        return ". ".join(headlines) + ("." if headlines else "")
-
+        raw = yf.Ticker(ticker).news or []
+        items = _parse_yfinance_news(raw, limit=limit)
+        if items:
+            return items
     except Exception as e:
-        print(f"[get_news] Error for {ticker}: {e}")
+        print(f"[get_news_items] yfinance error for {ticker}: {e}")
+
+    return _fetch_rss_news(ticker, limit=limit)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_news(ticker: str) -> str:
+    """Return a clean headline summary string for AI sentiment & prompt grounding."""
+    items = get_news_items(ticker, limit=5)
+    if not items:
         return ""
+    headlines = [item["title"].rstrip(". ").strip() for item in items if item.get("title")]
+    return ". ".join(headlines) + ("." if headlines else "")
