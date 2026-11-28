@@ -1,28 +1,33 @@
+
+
 from dotenv import load_dotenv
 load_dotenv()
 
+import time
+from datetime import datetime, time as dtime
+
 import streamlit as st
 import plotly.graph_objs as go
-import pandas as pd
 import plotly.express as px
-import yfinance as yf
-import re
-from datetime import datetime, timedelta
+import pandas as pd
+import pytz
 
 from agent import run_quant_agent
-from tools import get_stock_metrics, get_news
+from tools import get_stock_metrics, get_stock_history, get_news
 
-# =========================
-#  PRO-LEVEL STYLING (THE "LIMIT BREAKER")
-# =========================
-st.set_page_config(page_title="QuantInsight | Pro Terminal", layout="wide", initial_sidebar_state="expanded")
+
+st.set_page_config(
+    page_title="QuantInsight | Pro Terminal",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 st.markdown("""
     <style>
     /* Main Background & Font */
     .main { background-color: #0e1117; font-family: 'Inter', sans-serif; }
-   
-    /* Custom Card Styling */
+
+    /* Metric Card Styling */
     .stMetric {
         background: rgba(255, 255, 255, 0.05);
         padding: 15px;
@@ -31,7 +36,7 @@ st.markdown("""
         transition: transform 0.3s ease;
     }
     .stMetric:hover { transform: translateY(-5px); border-color: #00d4ff; }
-   
+
     /* Header Gradient */
     .header-text {
         font-weight: 800;
@@ -39,207 +44,302 @@ st.markdown("""
         -webkit-background-clip: text;
         -webkit-text-fill-color: transparent;
         font-size: 42px;
+        line-height: 1.1;
     }
-   
+
     /* Status Labels */
-    .status-low { color: #00ff88; font-weight: bold; }
-    .status-mod { color: #ffaa00; font-weight: bold; }
+    .status-low  { color: #00ff88; font-weight: bold; }
+    .status-mod  { color: #ffaa00; font-weight: bold; }
     .status-high { color: #ff4b4b; font-weight: bold; }
-   
-    /* Sidebar Cleanup */
-    .css-1d391kg { background-color: #161b22; }
+
+    /* Sidebar override — keep accent consistent */
+    section[data-testid="stSidebar"] {
+        background-color: #161b22;
+    }
     </style>
     """, unsafe_allow_html=True)
 
-# =========================
-#  SIDEBAR & CONFIG
-# =========================
-with st.sidebar:
-    st.image("https://cdn-icons-png.flaticon.com/512/2108/2108625.png", width=80)
-    st.markdown("<h2 style='color:#00d4ff;'>Terminal Config</h2>", unsafe_allow_html=True)
-   
-    tickers = st.text_input("Asset Tickers", value="AAPL, TSLA, NVDA", help="Comma separated tickers (e.g. BTC-USD, MSFT)")
-    timeframe = st.select_slider("Chart Horizon", options=["1mo", "3mo", "6mo", "1y"], value="3mo")
-   
-    st.markdown("---")
-    analyze_btn = st.button(" EXECUTE ANALYSIS", use_container_width=True)
-    
-   
-    st.info("Terminal v2.4.0-Stable | Connected to Live Quant Agent")
 
-# =========================
-#  HEADER SECTION
-# =========================
+def _market_status() -> str:
+   
+    et = pytz.timezone("US/Eastern")
+    now_et = datetime.now(et)
+    market_open  = dtime(9, 30)  
+    market_close = dtime(16, 0)   
+    is_open = (
+        now_et.weekday() < 5 and          
+        market_open <= now_et.time() < market_close
+    )
+    return "OPEN" if is_open else "CLOSED"
+
+
+with st.sidebar:
+    st.markdown("## 📈 QuantInsight")
+    st.markdown("<h2 style='color:#00d4ff;'>Terminal Config</h2>", unsafe_allow_html=True)
+
+    tickers_input = st.text_input(
+        "Asset Tickers",
+        value="AAPL, TSLA, NVDA",
+        help="Comma-separated tickers (e.g. BTC-USD, MSFT, SPY)",
+    )
+    timeframe = st.select_slider(
+        "Chart Horizon",
+        options=["1mo", "3mo", "6mo", "1y"],
+        value="3mo",
+    )
+
+    st.markdown("---")
+    analyze_btn = st.button("⚡ EXECUTE ANALYSIS", use_container_width=True, type="primary")
+
+    st.markdown("---")
+   
+    st.caption(
+        "⚠️ **Not financial advice.** This tool is for educational and "
+        "research purposes only. Do not make investment decisions based solely "
+        "on this output."
+    )
+
+
 col_h1, col_h2 = st.columns([2, 1])
 with col_h1:
     st.markdown('<p class="header-text">QuantInsight Pro</p>', unsafe_allow_html=True)
-    st.markdown(f"**Session:** `{datetime.now().strftime('%Y-%m-%d %H:%M')}` | **Market Status:** `OPEN`")
+    
+    mkt_status = _market_status()
+    mkt_color  = "#00ff88" if mkt_status == "OPEN" else "#ff4b4b"
+    st.markdown(
+        f"**Session:** `{datetime.now().strftime('%Y-%m-%d %H:%M')}` &nbsp;|&nbsp; "
+        f"**Market:** <span style='color:{mkt_color};font-weight:bold;'>{mkt_status}</span>",
+        unsafe_allow_html=True,
+    )
 
-# =========================
-#  CORE ENGINE
-# =========================
+
 if analyze_btn:
-    if not tickers:
+   
+    raw = tickers_input.strip()
+    if not raw:
         st.toast("Error: No tickers provided", icon="❌")
-        st.stop()
+      
+    else:
+        ticker_list = [t.strip().upper() for t in raw.split(",") if t.strip()]
 
-    ticker_list = [t.strip().upper() for t in tickers.split(",") if t.strip()]
-   
-    # Progress UI
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-   
-    results = []
-    analysis_map = {}
+        progress_bar = st.progress(0)
+        status_text  = st.empty()
 
-    for idx, ticker in enumerate(ticker_list):
-        status_text.text(f"Fetching Data: {ticker}")
-        data = get_stock_metrics(ticker)
-       
-        if not data or "error" in data:
-            st.warning(f"Engine Failure: {ticker} - Skipping")
+        results      = []
+        analysis_map = {}
+        t_start      = time.time()  
+
+        for idx, ticker in enumerate(ticker_list):
+            status_text.text(f"Fetching data: {ticker} …")
+
+            data = get_stock_metrics(ticker)
+
+            if not data or "error" in data:
+                st.warning(f"Ticker not found: **{ticker}** — skipping.")
+                progress_bar.progress((idx + 1) / len(ticker_list))
+                continue
+
+            status_text.text(f"Running AI analysis: {ticker} …")
+
+         
+            agent_result = run_quant_agent(ticker, stock_data=data)
+            analysis_map[ticker] = agent_result
+
+          
+            score = int(agent_result.get("risk_score", 50))
+
+            results.append({
+                "Ticker":     ticker,
+                "Price":      float(data.get("price", 0.0)),
+                "RSI":        float(data.get("rsi",   0.0)),
+                "MA50":       float(data.get("ma50",  0.0)),
+                "Risk Score": score,
+                "News":       get_news(ticker) or "",
+            })
             progress_bar.progress((idx + 1) / len(ticker_list))
-            continue
 
-        status_text.text(f"Agent Logic: {ticker}")
-        agent_result = run_quant_agent(ticker)
-        analysis_map[ticker] = agent_result
+        latency = time.time() - t_start   
 
-        # Extract Risk Score
-        match = re.search(r'Risk Score:\s*(\d+)', agent_result)
-        score = int(match.group(1)) if match else 50
-       
-        # Safely get dictionary keys
-        results.append({
-            "Ticker": ticker,
-            "Price": float(data.get("price", 0.0)),
-            "RSI": float(data.get("rsi", 0.0)),
-            "MA50": float(data.get("ma50", 0.0)),
-            "Risk Score": score,
-            "News": get_news(ticker) or ""
-        })
-        progress_bar.progress((idx + 1) / len(ticker_list))
-
-    if not results:
         status_text.empty()
         progress_bar.empty()
-        st.error("Terminal could not resolve any valid tickers.")
-        st.stop()
 
-    df = pd.DataFrame(results)
-    status_text.empty()
-    progress_bar.empty()
+        if not results:
+            st.error("Could not resolve any valid tickers. Please check your input.")
+         
+            st.session_state.pop("results_df",    None)
+            st.session_state.pop("analysis_map",  None)
+            st.session_state.pop("latency",       None)
+            st.session_state.pop("timeframe",     None)
+        else:
+            df = pd.DataFrame(results)
+          
+            st.session_state["results_df"]   = df
+            st.session_state["analysis_map"] = analysis_map
+            st.session_state["latency"]      = latency
+            st.session_state["timeframe"]    = timeframe
 
-    # =========================
-    #  EXECUTIVE OVERVIEW
-    # =========================
+
+if "results_df" in st.session_state:
+    df           = st.session_state["results_df"]
+    analysis_map = st.session_state["analysis_map"]
+    latency      = st.session_state.get("latency", 0.0)
+    cached_tf    = st.session_state.get("timeframe", timeframe)
+
+   
     st.markdown("### 📊 Portfolio Intelligence")
     m1, m2, m3, m4 = st.columns(4)
-   
-    avg_risk = df["Risk Score"].mean()
-    risk_color = "normal" if avg_risk < 60 else "inverse"
-   
-    m1.metric("Coverage", len(df))
-    m2.metric("Mean RSI", f"{df['RSI'].mean():.2f}", delta_color=risk_color)
-    m3.metric("Aggregate Risk", f"{avg_risk:.1f}%")
-    m4.metric("Engine Latency", "1.2s", delta="Optimum")
 
-    # =========================
-    #  DUAL-TAB INTERFACE
-    # =========================
-    tab_market, tab_tech, tab_ai = st.tabs(["📈 Market View", "📉 Technical Terminal", "🤖 AI Quant Reasoning"])
+    avg_risk   = df["Risk Score"].mean()
+    risk_color = "normal" if avg_risk < 60 else "inverse"
+
+    m1.metric("Coverage",        f"{len(df)} assets")
+    m2.metric("Mean RSI",        f"{df['RSI'].mean():.2f}", delta_color=risk_color)
+    m3.metric("Aggregate Risk",  f"{avg_risk:.1f}%")
+    m4.metric("Engine Latency",  f"{latency:.1f}s")   # QW-3: real value
+
+    tab_market, tab_tech, tab_ai = st.tabs(
+        ["📈 Market View", "📉 Technical Terminal", "🤖 AI Quant Reasoning"]
+    )
 
     with tab_market:
         col_table, col_risk = st.columns([2, 1])
-       
+
         with col_table:
             st.markdown("**Active Asset Comparison**")
-            st.dataframe(df.drop(columns=["News"]), use_container_width=True)
-           
+
+            display_df = df.drop(columns=["News"]).copy()
+            styled = display_df.style.format({
+                "Price":      "${:.2f}",
+                "RSI":        "{:.2f}",
+                "MA50":       "${:.2f}",
+                "Risk Score": "{:.0f}",
+            })
+            st.dataframe(styled, use_container_width=True, hide_index=True)
+
         with col_risk:
-            fig_risk = px.bar(df, x="Ticker", y="Risk Score", color="Risk Score",
-                             color_continuous_scale="RdYlGn_r", title="Risk Exposure Index")
-            fig_risk.update_layout(template="plotly_dark", height=300, margin=dict(t=30, b=0, l=0, r=0))
+            fig_risk = px.bar(
+                df, x="Ticker", y="Risk Score",
+                color="Risk Score",
+                color_continuous_scale="RdYlGn_r",
+                title="Risk Exposure Index",
+            )
+            fig_risk.update_layout(
+                template="plotly_dark",
+                height=300,
+                margin=dict(t=40, b=0, l=0, r=0),
+                coloraxis_colorbar=dict(title="Risk Score"),
+            )
             st.plotly_chart(fig_risk, use_container_width=True)
 
     with tab_tech:
         st.markdown("**High-Fidelity Price Action**")
-        for ticker in df["Ticker"]:
-            with st.expander(f"TECHNICAL CHART: {ticker}", expanded=True):
-                stock = yf.Ticker(ticker)
-                hist = stock.history(period=timeframe)
-               
-                # FIX: Handle empty yfinance responses gracefully
+        for i, ticker in enumerate(df["Ticker"]):
+            
+            with st.expander(f"TECHNICAL CHART: {ticker}", expanded=(i == 0)):
+
+                
+                hist = get_stock_history(ticker, period=cached_tf)
+
                 if hist.empty:
                     st.warning(f"No charting data available for {ticker} in the selected timeframe.")
                     continue
-               
+
                 fig = go.Figure(data=[go.Candlestick(
                     x=hist.index,
-                    open=hist['Open'], high=hist['High'],
-                    low=hist['Low'], close=hist['Close'],
-                    name="Price"
+                    open=hist["Open"], high=hist["High"],
+                    low=hist["Low"],   close=hist["Close"],
+                    name="Price",
                 )])
-               
-                # FIX: Ensure enough data points exist before calculating/plotting MA
+
+                
                 if len(hist) >= 20:
-                    fig.add_trace(go.Scatter(x=hist.index, y=hist['Close'].rolling(window=20).mean(),
-                                             line=dict(color='#00d4ff', width=1.5), name='MA20'))
-               
-                fig.update_layout(template="plotly_dark", xaxis_rangeslider_visible=False,
-                                 height=400, margin=dict(t=0, b=0, l=10, r=10))
+                    fig.add_trace(go.Scatter(
+                        x=hist.index,
+                        y=hist["Close"].rolling(window=20).mean(),
+                        line=dict(color="#00d4ff", width=1.5),
+                        name="MA20",
+                    ))
+
+             
+                if len(hist) >= 50:
+                    fig.add_trace(go.Scatter(
+                        x=hist.index,
+                        y=hist["Close"].rolling(window=50).mean(),
+                        line=dict(color="#ffaa00", width=1.5, dash="dot"),
+                        name="MA50",
+                    ))
+
+                fig.update_layout(
+                    template="plotly_dark",
+                    xaxis_rangeslider_visible=False,
+                    height=420,
+                    margin=dict(t=10, b=0, l=10, r=10),
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02),
+                )
                 st.plotly_chart(fig, use_container_width=True)
 
+   
     with tab_ai:
         for ticker in df["Ticker"]:
-            st.markdown(f"#### 分析报告 (Analysis Report): {ticker}")
+            
+            st.markdown(f"#### Analysis Report: {ticker}")
             c1, c2 = st.columns([1, 2])
-           
+
+            agent_out = analysis_map.get(ticker, {})
+            score = int(agent_out.get("risk_score", 50))
+            verdict = agent_out.get("verdict", "HOLD")
+            reasoning = agent_out.get("reasoning", {})
+            is_fallback = agent_out.get("fallback", False)
+
+            status_class = "status-low" if score < 40 else "status-mod" if score < 70 else "status-high"
+            label        = "SAFE"       if score < 40 else "CAUTION"    if score < 70 else "DANGER"
+
             with c1:
-                score = df[df['Ticker'] == ticker]['Risk Score'].values[0]
-                status_class = "status-low" if score < 40 else "status-mod" if score < 70 else "status-high"
-                label = "SAFE" if score < 40 else "CAUTION" if score < 70 else "DANGER"
-               
-                st.markdown(f"**Quant Score:** <span class='{status_class}'>{score}%</span>", unsafe_allow_html=True)
-                st.markdown(f"**Security Rating:** <span class='{status_class}'>{label}</span>", unsafe_allow_html=True)
-               
-                # st.write("**Recent News Sentiments:**")
-                # news_txt = df[df['Ticker'] == ticker]['News'].values[0]
-               
-                # # Ensure it's a valid string before splitting
-                # if isinstance(news_txt, str) and news_txt.strip():
-                #     for line in news_txt.split('.')[:4]:
-                #         if len(line.strip()) > 5: st.caption(f"• {line.strip()}")
-                # else:
-                #     st.caption("No sentiment data available.")
-                st.write("**Recent News Sentiments:**")
-                news_txt = df[df['Ticker'] == ticker]['News'].values[0]
+              
+                st.markdown(
+                    f"**Risk Score:** <span class='{status_class}'>{score}%</span>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    f"**Security Rating:** <span class='{status_class}'>{label}</span>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    f"**Final Verdict:** <span class='{status_class}'>{verdict}</span>",
+                    unsafe_allow_html=True,
+                )
+                if is_fallback:
+                    st.caption("⚠️ Heuristic fallback (AI API unavailable)")
+
+                st.write("**Recent News:**")
+                news_txt = df[df["Ticker"] == ticker]["News"].values[0]
                 if isinstance(news_txt, str) and news_txt.strip():
-                    # Split by newlines, regular periods, or Japanese full stops
-                    split_news = re.split(r'[\n.。]+', news_txt)
-                    
-                    # Track valid lines so we only show up to 4
-                    valid_lines = [line.strip() for line in split_news if len(line.strip()) > 15]
-                    
-                    for line in valid_lines[:4]:
+                    for line in [l.strip() for l in news_txt.split(". ") if len(l.strip()) > 15][:3]:
                         st.caption(f"• {line}")
                 else:
-                    st.caption("No sentiment data available.")
+                    st.caption("No news available.")
 
             with c2:
-                st.markdown(" **AI Intelligence Feed**")
-                st.info(analysis_map[ticker])
+                st.markdown("**🤖 AI Intelligence Feed**")
+                if reasoning:
+                    st.info(
+                        f"**RSI:** {reasoning.get('rsi_insight', '—')}\n\n"
+                        f"**Trend:** {reasoning.get('trend_insight', '—')}\n\n"
+                        f"**Sentiment:** {reasoning.get('sentiment_insight', '—')}"
+                    )
+                else:
+                    st.info("No AI reasoning available.")
 
-# =========================
-#  IDLE STATE
-# =========================
 else:
+    
     st.divider()
     st.markdown("""
         ### Welcome to the Quant Terminal
-        Enter tickers in the sidebar and click **Execute** to begin real-time data ingestion.
+        Enter tickers in the sidebar and click **Execute** to begin analysis.
+
         The system will trigger:
-        - 📡 Live Price Scraping
-        - 📉 Technical Indicator Calculation (RSI/MA50)
-        - 🧠 Neural-Agent Sentiment Analysis
+        - 📡 Live Price Scraping (cached 5 min)
+        - 📈 Technical Indicators — RSI-14 (Wilder EMA), MA20, MA50
+        - 🧠 AI Risk Assessment via Gemini
+        - 📰 News Sentiment (filtered to relevant headlines)
     """)
