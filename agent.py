@@ -25,42 +25,79 @@ def _get_client() -> genai.Client:
 _MODEL_MAIN = "gemini-4-hydrogen"
 _MODEL_LITE = "gemini-3.5-flash-lite"
 
+_PORTFOLIO_VERDICTS = {"AGGRESSIVE", "BALANCED", "DEFENSIVE", "CONCENTRATED"}
 
-def _safe_generate(prompt: str, json_mode: bool = True) -> dict | str:
-    
+_PORTFOLIO_SYSTEM_INSTRUCTION = (
+    "You are a Senior CFA-level Quantitative Portfolio Analyst. "
+    "STRICT GROUNDING RULE: Every single number, percentage, ratio, weight, "
+    "correlation, or date you cite MUST come verbatim from the JSON payload "
+    "provided in the user prompt. NEVER invent, extrapolate, or estimate "
+    "metrics that are not in the payload. Do not predict future prices. "
+    "If a metric such as beta is null or unavailable, explicitly state it is N/A. "
+    "Return ONLY valid JSON matching the requested schema."
+)
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def _safe_generate(
+    prompt: str,
+    json_mode: bool = True,
+    system_instruction: str | None = None,
+    model: str | None = None,
+) -> dict | str:
     client = _get_client()
-    config = (
-        types.GenerateContentConfig(response_mime_type="application/json")
-        if json_mode
-        else None
-    )
+    config_kwargs: dict = {}
+    if json_mode:
+        config_kwargs["response_mime_type"] = "application/json"
+    if system_instruction:
+        config_kwargs["system_instruction"] = system_instruction
+    config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
 
-    for attempt in range(3):
-        try:
-            kwargs: dict = dict(model=_MODEL_MAIN, contents=prompt)
-            if config:
-                kwargs["config"] = config
+    primary_model = model or _MODEL_MAIN
+    models_to_try = [primary_model]
+    if primary_model == _MODEL_MAIN:
+        models_to_try.append(_MODEL_LITE)
 
-            response = client.models.generate_content(**kwargs)
-            raw = response.text
+    last_error = "API unavailable"
+    for active_model in models_to_try:
+        max_attempts = 3 if active_model == primary_model else 1
+        for attempt in range(max_attempts):
+            try:
+                kwargs: dict = dict(model=active_model, contents=prompt)
+                if config:
+                    kwargs["config"] = config
 
-            if json_mode:
-                return json.loads(raw)
-            return raw
+                response = client.models.generate_content(**kwargs)
+                raw = response.text
 
-        except json.JSONDecodeError as e:
-            print(f"[agent] JSON parse error on attempt {attempt + 1}: {e}")
-            if attempt == 2:
-                return {"error": f"JSON parse failed: {e}"}
-            time.sleep(2 ** attempt)
+                if json_mode:
+                    return json.loads(_strip_json_fences(raw))
+                return raw
 
-        except Exception as e:
-            print(f"[agent] API error on attempt {attempt + 1}: {e}")
-            if attempt == 2:
-                return {"error": str(e)}
-            time.sleep(2 ** attempt)
+            except json.JSONDecodeError as e:
+                last_error = f"JSON parse failed: {e}"
+                print(f"[agent] JSON parse error ({active_model}) on attempt {attempt + 1}: {e}")
+                if attempt < max_attempts - 1:
+                    time.sleep(2 ** attempt)
 
-    return {"error": "API unavailable after 3 retries"}
+            except Exception as e:
+                last_error = str(e)
+                print(f"[agent] API error ({active_model}) on attempt {attempt + 1}: {e}")
+                if attempt < max_attempts - 1:
+                    time.sleep(2 ** attempt)
+
+    return {"error": last_error}
 
 
 
@@ -176,6 +213,284 @@ Return this exact JSON schema:
     fallback = _heuristic_result(stock_data)
     fallback["fallback"] = True
     return fallback
+
+
+def _extract_correlation_summary(correlation_matrix) -> dict:
+    """Extract unique correlation pairs and min/max pairs from a DataFrame or dict."""
+    if correlation_matrix is None:
+        return {"pairs": [], "highest_pair": None, "lowest_pair": None, "matrix": {}}
+
+    if hasattr(correlation_matrix, "to_dict"):
+        if getattr(correlation_matrix, "empty", False):
+            return {"pairs": [], "highest_pair": None, "lowest_pair": None, "matrix": {}}
+        tickers = [str(c) for c in correlation_matrix.columns]
+        raw_matrix = {
+            str(r): {str(c): round(float(correlation_matrix.loc[r, c]), 4) for c in correlation_matrix.columns}
+            for r in correlation_matrix.index
+        }
+    elif isinstance(correlation_matrix, dict) and correlation_matrix:
+        tickers = [str(k) for k in correlation_matrix.keys()]
+        raw_matrix = {
+            str(r): {str(c): round(float(v), 4) for c, v in cols.items()}
+            for r, cols in correlation_matrix.items()
+            if isinstance(cols, dict)
+        }
+    else:
+        return {"pairs": [], "highest_pair": None, "lowest_pair": None, "matrix": {}}
+
+    pairs = []
+    for i in range(len(tickers)):
+        for j in range(i + 1, len(tickers)):
+            t1, t2 = tickers[i], tickers[j]
+            val = raw_matrix.get(t1, {}).get(t2)
+            if val is not None:
+                pairs.append({"pair": f"{t1}/{t2}", "correlation": round(float(val), 4)})
+
+    highest_pair = max(pairs, key=lambda p: p["correlation"]) if pairs else None
+    lowest_pair = min(pairs, key=lambda p: p["correlation"]) if pairs else None
+    return {
+        "pairs": pairs,
+        "highest_pair": highest_pair,
+        "lowest_pair": lowest_pair,
+        "matrix": raw_matrix,
+    }
+
+
+def _build_portfolio_payload(
+    portfolio_metrics: dict,
+    correlation_matrix=None,
+    ticker_data: dict[str, dict] | None = None,
+) -> dict:
+    """Build a strictly grounded JSON payload from quant_engine outputs and ticker data."""
+    eff_weights = portfolio_metrics.get("effective_weights", {}) or {}
+    beta_val = portfolio_metrics.get("beta")
+
+    metrics_block = {
+        "sharpe_ratio": round(float(portfolio_metrics.get("sharpe_ratio", 0.0)), 2),
+        "sortino_ratio": round(float(portfolio_metrics.get("sortino_ratio", 0.0)), 2),
+        "max_drawdown_pct": round(float(portfolio_metrics.get("max_drawdown", 0.0)) * 100.0, 2),
+        "beta_vs_spy": round(float(beta_val), 2) if beta_val is not None else None,
+        "var_95_pct": round(float(portfolio_metrics.get("var_95", 0.0)) * 100.0, 2),
+        "annualized_return_pct": round(float(portfolio_metrics.get("annualized_return", 0.0)) * 100.0, 2),
+        "annualized_vol_pct": round(float(portfolio_metrics.get("annualized_vol", 0.0)) * 100.0, 2),
+        "trading_days": int(portfolio_metrics.get("trading_days", 0)),
+        "short_history": bool(portfolio_metrics.get("short_history", False)),
+    }
+
+    weights_pct = {
+        str(t): round(float(w) * 100.0, 2)
+        for t, w in eff_weights.items()
+    }
+
+    per_ticker_block: dict[str, dict] = {}
+    source_tickers = ticker_data or {}
+    all_tickers = list(dict.fromkeys([*weights_pct.keys(), *source_tickers.keys()]))
+    for ticker in all_tickers:
+        info = source_tickers.get(ticker, {})
+        news_raw = str(info.get("news", "") or "").strip()
+        per_ticker_block[ticker] = {
+            "weight_pct": weights_pct.get(ticker, 0.0),
+            "price": round(float(info.get("price", 0.0)), 2) if info.get("price") is not None else None,
+            "rsi_14": round(float(info.get("rsi", 0.0)), 2) if info.get("rsi") is not None else None,
+            "ma50": round(float(info.get("ma50", 0.0)), 2) if info.get("ma50") is not None else None,
+            "risk_score": int(info["risk_score"]) if info.get("risk_score") is not None else None,
+            "verdict": info.get("verdict"),
+            "news_snippet": news_raw[:300] if news_raw else "",
+        }
+
+    return {
+        "portfolio_metrics": metrics_block,
+        "normalized_weights_pct": weights_pct,
+        "correlations": _extract_correlation_summary(correlation_matrix),
+        "per_ticker": per_ticker_block,
+    }
+
+
+def _portfolio_fallback(payload: dict) -> dict:
+    """Deterministic, metric-grounded fallback when Gemini API is unavailable."""
+    m = payload["portfolio_metrics"]
+    weights = payload["normalized_weights_pct"]
+    corr = payload["correlations"]
+    per_ticker = payload["per_ticker"]
+
+    max_weight_ticker = max(weights, key=weights.get) if weights else None
+    max_weight_val = weights[max_weight_ticker] if max_weight_ticker else 0.0
+    beta = m.get("beta_vs_spy")
+    vol = m.get("annualized_vol_pct", 0.0)
+
+    if len(weights) <= 1 or max_weight_val >= 50.0:
+        verdict = "CONCENTRATED"
+    elif (beta is not None and beta >= 1.2) or vol >= 25.0:
+        verdict = "AGGRESSIVE"
+    elif (beta is not None and beta <= 0.8) and vol <= 15.0:
+        verdict = "DEFENSIVE"
+    else:
+        verdict = "BALANCED"
+
+    beta_str = f"{beta:.2f}" if beta is not None else "N/A"
+    exec_summary = (
+        f"The portfolio posts a Sharpe ratio of {m['sharpe_ratio']:.2f} and Sortino ratio of "
+        f"{m['sortino_ratio']:.2f} over {m['trading_days']} trading days. "
+        f"Market sensitivity (Beta vs SPY) is {beta_str}, with a historical max drawdown of "
+        f"{m['max_drawdown_pct']:.2f}% and a 95% daily VaR of {m['var_95_pct']:.2f}%."
+    )
+
+    high_pair = corr.get("highest_pair")
+    low_pair = corr.get("lowest_pair")
+    if high_pair and low_pair:
+        div_note = (
+            f"Highest pairwise correlation is {high_pair['pair']} ({high_pair['correlation']:.2f}) "
+            f"and lowest is {low_pair['pair']} ({low_pair['correlation']:.2f}); "
+            f"largest allocation is {max_weight_ticker} at {max_weight_val:.2f}%."
+        )
+    else:
+        div_note = (
+            f"Single-asset or limited-pair portfolio with {max_weight_ticker or 'N/A'} "
+            f"at {max_weight_val:.2f}% weight; cross-asset diversification is limited."
+        )
+
+    key_risks = [
+        f"Peak-to-trough max drawdown reached {m['max_drawdown_pct']:.2f}% with 95% daily VaR at {m['var_95_pct']:.2f}%.",
+        f"Annualized volatility stands at {m['annualized_vol_pct']:.2f}% (Beta vs SPY: {beta_str}).",
+    ]
+    if max_weight_ticker and max_weight_val >= 40.0:
+        key_risks.append(
+            f"Weight concentration in {max_weight_ticker} ({max_weight_val:.2f}%) amplifies single-name risk."
+        )
+    if m.get("short_history"):
+        key_risks.append(
+            f"Short sample window ({m['trading_days']} trading days) reduces statistical confidence."
+        )
+
+    ticker_commentary = {}
+    for ticker, info in per_ticker.items():
+        w = info.get("weight_pct", 0.0)
+        rsi = info.get("rsi_14")
+        price = info.get("price")
+        ma50 = info.get("ma50")
+        trend = "above MA50" if (price is not None and ma50 and price >= ma50) else "below MA50"
+        rsi_str = f"RSI {rsi:.2f}" if rsi is not None else "RSI N/A"
+        ticker_commentary[ticker] = (
+            f"Allocated at {w:.2f}% weight; trading {trend} with {rsi_str}."
+        )
+
+    return {
+        "portfolio_verdict": verdict,
+        "executive_summary": exec_summary,
+        "diversification_assessment": div_note,
+        "key_risks": key_risks,
+        "ticker_commentary": ticker_commentary,
+        "fallback": True,
+    }
+
+
+def _validate_portfolio_response(result: dict, payload: dict) -> dict | None:
+    """Validate and normalize structured JSON returned by Gemini."""
+    if not isinstance(result, dict) or "error" in result:
+        return None
+    if not result.get("executive_summary") and not result.get("portfolio_verdict"):
+        return None
+
+    fallback_data = _portfolio_fallback(payload)
+
+    verdict = str(result.get("portfolio_verdict", "")).strip().upper()
+    if verdict not in _PORTFOLIO_VERDICTS:
+        verdict = fallback_data["portfolio_verdict"]
+
+    exec_summary = str(result.get("executive_summary", "")).strip() or fallback_data["executive_summary"]
+    div_assess = (
+        str(result.get("diversification_assessment", "")).strip()
+        or fallback_data["diversification_assessment"]
+    )
+
+    raw_risks = result.get("key_risks")
+    if isinstance(raw_risks, list):
+        key_risks = [str(r).strip() for r in raw_risks if str(r).strip()]
+    elif isinstance(raw_risks, str) and raw_risks.strip():
+        key_risks = [raw_risks.strip()]
+    else:
+        key_risks = []
+    if not key_risks:
+        key_risks = fallback_data["key_risks"]
+
+    raw_commentary = result.get("ticker_commentary")
+    commentary: dict[str, str] = {}
+    if isinstance(raw_commentary, dict):
+        commentary = {
+            str(k).upper(): str(v).strip()
+            for k, v in raw_commentary.items()
+            if str(v).strip()
+        }
+    elif isinstance(raw_commentary, list):
+        for item in raw_commentary:
+            if isinstance(item, dict) and item.get("ticker"):
+                text = str(item.get("commentary") or item.get("role") or "").strip()
+                if text:
+                    commentary[str(item["ticker"]).upper()] = text
+
+    for ticker, fb_text in fallback_data["ticker_commentary"].items():
+        if ticker not in commentary:
+            commentary[ticker] = fb_text
+
+    return {
+        "portfolio_verdict": verdict,
+        "executive_summary": exec_summary,
+        "diversification_assessment": div_assess,
+        "key_risks": key_risks,
+        "ticker_commentary": commentary,
+        "fallback": False,
+    }
+
+
+def run_portfolio_analysis(
+    portfolio_metrics: dict,
+    correlation_matrix=None,
+    ticker_data: dict[str, dict] | None = None,
+) -> dict:
+    """Run grounded comparative portfolio synthesis using quant_engine outputs."""
+    if not portfolio_metrics:
+        return {
+            "portfolio_verdict": "BALANCED",
+            "executive_summary": "Insufficient portfolio metrics to generate synthesis.",
+            "diversification_assessment": "No correlation or weight data available.",
+            "key_risks": ["Insufficient historical price overlap for portfolio risk calculation."],
+            "ticker_commentary": {},
+            "fallback": True,
+        }
+
+    payload = _build_portfolio_payload(portfolio_metrics, correlation_matrix, ticker_data)
+    prompt = f"""
+Analyze the following portfolio using ONLY the exact numbers in the JSON payload below.
+Return ONLY valid JSON — no markdown, no extra text.
+
+PORTFOLIO PAYLOAD:
+{json.dumps(payload, indent=2)}
+
+REQUIRED OUTPUT SCHEMA:
+{{
+  "portfolio_verdict": "<AGGRESSIVE|BALANCED|DEFENSIVE|CONCENTRATED>",
+  "executive_summary": "<2-3 sentences citing the exact Sharpe, Beta, Max Drawdown %, and 95% VaR % from portfolio_metrics>",
+  "diversification_assessment": "<1-2 sentences explicitly referencing the highest/lowest ticker correlation pairs and normalized weight concentration>",
+  "key_risks": [
+    "<concise risk bullet grounded in the supplied metrics>",
+    "<concise risk bullet grounded in the supplied metrics>"
+  ],
+  "ticker_commentary": {{
+    "<TICKER>": "<concise comparative role of each ticker in the portfolio>"
+  }}
+}}
+"""
+    raw_result = _safe_generate(
+        prompt,
+        json_mode=True,
+        system_instruction=_PORTFOLIO_SYSTEM_INSTRUCTION,
+        model=_MODEL_MAIN,
+    )
+    validated = _validate_portfolio_response(raw_result, payload)
+    if validated is not None:
+        return validated
+
+    return _portfolio_fallback(payload)
 
 
 if __name__ == "__main__":
