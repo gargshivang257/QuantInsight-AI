@@ -63,6 +63,7 @@ with st.sidebar:
    
     st.markdown("---")
     analyze_btn = st.button(" EXECUTE ANALYSIS", use_container_width=True)
+    
    
     st.info("Terminal v2.4.0-Stable | Connected to Live Quant Agent")
 
