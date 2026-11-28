@@ -12,7 +12,7 @@ import plotly.express as px
 import pandas as pd
 import pytz
 
-from agent import run_quant_agent
+from agent import run_quant_agent, run_portfolio_analysis
 from tools import get_stock_metrics, get_stock_history, get_news
 from quant_engine import (
     compute_returns,
@@ -81,6 +81,14 @@ def _market_status(now_et: datetime | None = None) -> str:
     return "OPEN" if is_open else "CLOSED"
 
 
+def _reset_equal_weights(tickers: list[str]) -> None:
+    if not tickers:
+        return
+    eq = round(100.0 / len(tickers), 2)
+    for t in tickers:
+        st.session_state[f"weight_{t}"] = eq
+
+
 with st.sidebar:
     st.markdown("## 📈 QuantInsight")
     st.markdown("<h2 style='color:#00d4ff;'>Terminal Config</h2>", unsafe_allow_html=True)
@@ -105,11 +113,17 @@ with st.sidebar:
                 raw_weights[t] = st.number_input(
                     f"{t} weight",
                     min_value=0.0,
-                    max_value=1000.0,
+                    max_value=100.0,
                     value=default_w,
                     step=5.0,
                     key=f"weight_{t}",
                 )
+            st.button(
+                "Reset Equal Weights",
+                use_container_width=True,
+                on_click=_reset_equal_weights,
+                args=(sidebar_tickers,),
+            )
             total_w = sum(raw_weights.values())
             if total_w > 0:
                 eff_str = " · ".join(
@@ -202,6 +216,8 @@ if analyze_btn:
             st.session_state.pop("analysis_map",  None)
             st.session_state.pop("latency",       None)
             st.session_state.pop("timeframe",     None)
+            st.session_state.pop("portfolio_analysis", None)
+            st.session_state.pop("portfolio_analysis_key", None)
         else:
             df = pd.DataFrame(results)
           
@@ -209,6 +225,8 @@ if analyze_btn:
             st.session_state["analysis_map"] = analysis_map
             st.session_state["latency"]      = latency
             st.session_state["timeframe"]    = timeframe
+            st.session_state.pop("portfolio_analysis", None)
+            st.session_state.pop("portfolio_analysis_key", None)
 
 
 if "results_df" in st.session_state:
@@ -228,6 +246,38 @@ if "results_df" in st.session_state:
     m2.metric("Mean RSI",        f"{df['RSI'].mean():.2f}", delta_color=risk_color)
     m3.metric("Aggregate Risk",  f"{avg_risk:.1f}%")
     m4.metric("Engine Latency",  f"{latency:.1f}s")   # QW-3: real value
+
+    # Pre-compute portfolio metrics & correlation matrix once for AI Synthesis + Portfolio Risk tabs
+    prices_dict = {}
+    for ticker in df["Ticker"]:
+        hist = get_stock_history(ticker, period=cached_tf)
+        if not hist.empty and "Close" in hist.columns:
+            prices_dict[ticker] = hist["Close"]
+
+    returns_df = pd.DataFrame()
+    portfolio_metrics = None
+    corr_df = pd.DataFrame()
+    if prices_dict:
+        prices_df = pd.DataFrame(prices_dict)
+        returns_df = compute_returns(prices_df)
+        if not returns_df.empty:
+            spy_hist = get_stock_history("SPY", period=cached_tf)
+            spy_returns = None
+            if not spy_hist.empty and "Close" in spy_hist.columns:
+                spy_ret_df = compute_returns(spy_hist[["Close"]])
+                if not spy_ret_df.empty:
+                    spy_returns = spy_ret_df["Close"]
+
+            active_weights = {t: raw_weights.get(t, 1.0) for t in returns_df.columns}
+            if sum(active_weights.values()) <= 0:
+                active_weights = {t: 1.0 for t in returns_df.columns}
+
+            portfolio_metrics = compute_portfolio_metrics(
+                returns_df,
+                active_weights,
+                benchmark_returns=spy_returns,
+            )
+            corr_df = compute_correlation_matrix(returns_df)
 
     tab_market, tab_tech, tab_ai, tab_risk = st.tabs(
         ["📈 Market View", "📉 Technical Terminal", "🤖 AI Quant Reasoning", "📊 Portfolio Risk"]
@@ -312,6 +362,73 @@ if "results_df" in st.session_state:
 
    
     with tab_ai:
+        st.markdown("### 🧠 Portfolio-Level Grounded Synthesis")
+        portfolio_out = None
+        if portfolio_metrics is None:
+            st.warning("Insufficient overlapping historical data to generate portfolio-level AI synthesis.")
+        else:
+            cache_sig = (
+                tuple(df["Ticker"].tolist()),
+                cached_tf,
+                tuple((k, round(v, 4)) for k, v in sorted(portfolio_metrics["effective_weights"].items())),
+            )
+            if (
+                "portfolio_analysis" not in st.session_state
+                or st.session_state.get("portfolio_analysis_key") != cache_sig
+            ):
+                ticker_payload = {}
+                for _, row in df.iterrows():
+                    t = row["Ticker"]
+                    a_out = analysis_map.get(t, {})
+                    ticker_payload[t] = {
+                        "price": row["Price"],
+                        "rsi": row["RSI"],
+                        "ma50": row["MA50"],
+                        "risk_score": a_out.get("risk_score", row["Risk Score"]),
+                        "verdict": a_out.get("verdict", "HOLD"),
+                        "news": row["News"],
+                    }
+                with st.spinner("Synthesizing portfolio-level AI analysis…"):
+                    st.session_state["portfolio_analysis"] = run_portfolio_analysis(
+                        portfolio_metrics,
+                        correlation_matrix=corr_df,
+                        ticker_data=ticker_payload,
+                    )
+                    st.session_state["portfolio_analysis_key"] = cache_sig
+
+            portfolio_out = st.session_state["portfolio_analysis"]
+            p_verdict = portfolio_out.get("portfolio_verdict", "BALANCED")
+            verdict_colors = {
+                "BALANCED": "#00ff88",
+                "DEFENSIVE": "#00d4ff",
+                "CONCENTRATED": "#ffaa00",
+                "AGGRESSIVE": "#ff4b4b",
+            }
+            v_color = verdict_colors.get(p_verdict, "#00d4ff")
+
+            st.markdown(
+                f"**Portfolio Verdict:** "
+                f"<span style='background:{v_color}22; color:{v_color}; border:1px solid {v_color}; "
+                f"padding:2px 10px; border-radius:6px; font-weight:700;'>{p_verdict}</span>",
+                unsafe_allow_html=True,
+            )
+            if portfolio_out.get("fallback"):
+                st.caption("⚠️ Grounded heuristic fallback (AI API unavailable)")
+
+            st.info(f"**Executive Summary:** {portfolio_out.get('executive_summary', '—')}")
+            st.markdown(
+                f"**Diversification Assessment:** {portfolio_out.get('diversification_assessment', '—')}"
+            )
+
+            risks = portfolio_out.get("key_risks", [])
+            if risks:
+                st.markdown("**Key Risks:**")
+                for risk_item in risks:
+                    st.markdown(f"- {risk_item}")
+
+        st.divider()
+        ticker_commentary = portfolio_out.get("ticker_commentary", {}) if portfolio_out else {}
+
         for ticker in df["Ticker"]:
             
             st.markdown(f"#### Analysis Report: {ticker}")
@@ -353,50 +470,30 @@ if "results_df" in st.session_state:
 
             with c2:
                 st.markdown("**🤖 AI Intelligence Feed**")
+                role_note = ticker_commentary.get(ticker)
                 if reasoning:
-                    st.info(
+                    feed_body = (
                         f"**RSI:** {reasoning.get('rsi_insight', '—')}\n\n"
                         f"**Trend:** {reasoning.get('trend_insight', '—')}\n\n"
                         f"**Sentiment:** {reasoning.get('sentiment_insight', '—')}"
                     )
+                    if role_note:
+                        feed_body += f"\n\n**Portfolio Role:** {role_note}"
+                    st.info(feed_body)
+                elif role_note:
+                    st.info(f"**Portfolio Role:** {role_note}")
                 else:
                     st.info("No AI reasoning available.")
 
     with tab_risk:
         st.markdown("**Portfolio Risk & Benchmark Analytics**")
-        prices_dict = {}
-        for ticker in df["Ticker"]:
-            hist = get_stock_history(ticker, period=cached_tf)
-            if not hist.empty and "Close" in hist.columns:
-                prices_dict[ticker] = hist["Close"]
-
         if not prices_dict:
             st.warning("Insufficient historical price data to compute portfolio risk metrics.")
         else:
-            prices_df = pd.DataFrame(prices_dict)
-            returns_df = compute_returns(prices_df)
-
-            spy_hist = get_stock_history("SPY", period=cached_tf)
-            spy_returns = None
-            if not spy_hist.empty and "Close" in spy_hist.columns:
-                spy_ret_df = compute_returns(spy_hist[["Close"]])
-                if not spy_ret_df.empty:
-                    spy_returns = spy_ret_df["Close"]
-
-            if returns_df.empty:
+            if returns_df.empty or portfolio_metrics is None:
                 st.warning("Not enough overlapping trading days to compute portfolio returns.")
             else:
-                active_weights = {
-                    t: raw_weights.get(t, 1.0) for t in returns_df.columns
-                }
-                if sum(active_weights.values()) <= 0:
-                    active_weights = {t: 1.0 for t in returns_df.columns}
-
-                metrics = compute_portfolio_metrics(
-                    returns_df,
-                    active_weights,
-                    benchmark_returns=spy_returns,
-                )
+                metrics = portfolio_metrics
 
                 if metrics["warning"]:
                     st.warning(metrics["warning"])
