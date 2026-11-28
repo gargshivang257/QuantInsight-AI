@@ -13,12 +13,13 @@ import pandas as pd
 import pytz
 
 from agent import run_quant_agent, run_portfolio_analysis
-from tools import get_stock_metrics, get_stock_history, get_news
+from tools import get_stock_metrics, get_stock_history, get_news, get_news_items
 from quant_engine import (
     compute_returns,
     compute_portfolio_metrics,
     compute_correlation_matrix,
 )
+from backtest_engine import run_strategy_backtest
 
 
 st.set_page_config(
@@ -279,8 +280,14 @@ if "results_df" in st.session_state:
             )
             corr_df = compute_correlation_matrix(returns_df)
 
-    tab_market, tab_tech, tab_ai, tab_risk = st.tabs(
-        ["📈 Market View", "📉 Technical Terminal", "🤖 AI Quant Reasoning", "📊 Portfolio Risk"]
+    tab_market, tab_tech, tab_ai, tab_risk, tab_backtest = st.tabs(
+        [
+            "📈 Market View",
+            "📉 Technical Terminal",
+            "🤖 AI Quant Reasoning",
+            "📊 Portfolio Risk",
+            "⏪ Strategy Backtest",
+        ]
     )
 
     with tab_market:
@@ -461,12 +468,23 @@ if "results_df" in st.session_state:
                     st.caption("⚠️ Heuristic fallback (AI API unavailable)")
 
                 st.write("**Recent News:**")
-                news_txt = df[df["Ticker"] == ticker]["News"].values[0]
-                if isinstance(news_txt, str) and news_txt.strip():
-                    for line in [l.strip() for l in news_txt.split(". ") if len(l.strip()) > 15][:3]:
-                        st.caption(f"• {line}")
+                news_items = get_news_items(ticker)
+                if news_items:
+                    for item in news_items[:5]:
+                        title = item.get("title", "")
+                        pub = item.get("publisher", "")
+                        url = item.get("url", "")
+                        if url:
+                            st.caption(f"• [{title}]({url})" + (f" — *{pub}*" if pub else ""))
+                        else:
+                            st.caption(f"• {title}" + (f" — *{pub}*" if pub else ""))
                 else:
-                    st.caption("No news available.")
+                    news_txt = df[df["Ticker"] == ticker]["News"].values[0]
+                    if isinstance(news_txt, str) and news_txt.strip():
+                        for line in [l.strip() for l in news_txt.split(". ") if len(l.strip()) > 15][:5]:
+                            st.caption(f"• {line}")
+                    else:
+                        st.caption("No news available.")
 
             with c2:
                 st.markdown("**🤖 AI Intelligence Feed**")
@@ -584,6 +602,149 @@ if "results_df" in st.session_state:
                     margin=dict(t=40, b=10, l=10, r=10),
                 )
                 st.plotly_chart(fig_corr, use_container_width=True)
+
+    with tab_backtest:
+        st.markdown("### ⏪ Strategy Backtesting Engine")
+        st.caption(
+            "Vectorized long-only backtest with strict 1-day anti-lookahead shift "
+            "(today's signal executes on tomorrow's return) and turnover transaction costs."
+        )
+
+        available_tickers = df["Ticker"].tolist()
+        if not available_tickers:
+            st.warning("No active tickers available to backtest.")
+        else:
+            ctrl1, ctrl2, ctrl3 = st.columns([1, 1.5, 1])
+            with ctrl1:
+                bt_ticker = st.selectbox(
+                    "Ticker",
+                    options=available_tickers,
+                    key="bt_ticker",
+                )
+            with ctrl2:
+                bt_strategy = st.selectbox(
+                    "Strategy",
+                    options=["SMA Crossover", "RSI Mean Reversion"],
+                    key="bt_strategy",
+                )
+            with ctrl3:
+                bt_cost_bps = st.slider(
+                    "Transaction Cost (bps)",
+                    min_value=0,
+                    max_value=50,
+                    value=10,
+                    step=1,
+                    key="bt_cost_bps",
+                )
+
+            param_valid = True
+            fast_w, slow_w = 20, 50
+            rsi_p, rsi_os, rsi_ob = 14, 30, 70
+
+            if bt_strategy == "SMA Crossover":
+                p1, p2 = st.columns(2)
+                with p1:
+                    fast_w = st.slider("Fast SMA Window", min_value=5, max_value=50, value=20, step=1, key="bt_fast_sma")
+                with p2:
+                    slow_w = st.slider("Slow SMA Window", min_value=10, max_value=200, value=50, step=5, key="bt_slow_sma")
+                if fast_w >= slow_w:
+                    st.error("Fast SMA window must be strictly less than Slow SMA window.")
+                    param_valid = False
+            else:
+                p1, p2, p3 = st.columns(3)
+                with p1:
+                    rsi_p = st.slider("RSI Period", min_value=5, max_value=30, value=14, step=1, key="bt_rsi_period")
+                with p2:
+                    rsi_os = st.slider("Oversold Buy Threshold", min_value=10, max_value=45, value=30, step=1, key="bt_rsi_os")
+                with p3:
+                    rsi_ob = st.slider("Overbought Exit Threshold", min_value=55, max_value=90, value=70, step=1, key="bt_rsi_ob")
+                if rsi_os >= rsi_ob:
+                    st.error("Oversold threshold must be strictly less than Overbought threshold.")
+                    param_valid = False
+
+            if param_valid:
+                bt_hist = get_stock_history(bt_ticker, period=cached_tf)
+                if bt_hist.empty or "Close" not in bt_hist.columns:
+                    st.warning(f"No historical price data available for {bt_ticker} ({cached_tf}).")
+                else:
+                    bt_res = run_strategy_backtest(
+                        bt_hist,
+                        strategy=bt_strategy,
+                        fast_window=fast_w,
+                        slow_window=slow_w,
+                        rsi_period=rsi_p,
+                        oversold=float(rsi_os),
+                        overbought=float(rsi_ob),
+                        transaction_cost_bps=float(bt_cost_bps),
+                    )
+
+                    if bt_res["warning"]:
+                        st.warning(bt_res["warning"])
+
+                    s_m = bt_res["strategy_metrics"]
+                    b_m = bt_res["buy_hold_metrics"]
+
+                    st.markdown(f"**{bt_strategy} vs. Buy & Hold ({bt_ticker}, {cached_tf})**")
+                    st.caption("Strategy Performance")
+                    s1, s2, s3, s4, s5, s6 = st.columns(6)
+                    s1.metric("Total Return", f"{s_m['total_return_pct']:.2f}%", delta=f"{s_m['total_return_pct'] - b_m['total_return_pct']:+.2f}% vs B&H")
+                    s2.metric("CAGR", f"{s_m['cagr_pct']:.2f}%")
+                    s3.metric("Sharpe Ratio", f"{s_m['sharpe_ratio']:.2f}")
+                    s4.metric("Max Drawdown", f"{s_m['max_drawdown_pct']:.2f}%")
+                    s5.metric("Win Rate", f"{s_m['win_rate_pct']:.1f}%")
+                    s6.metric("Total Trades", f"{s_m['num_trades']}")
+
+                    st.caption("Buy & Hold Benchmark")
+                    b1, b2, b3, b4, b5, b6 = st.columns(6)
+                    b1.metric("B&H Return", f"{b_m['total_return_pct']:.2f}%")
+                    b2.metric("B&H CAGR", f"{b_m['cagr_pct']:.2f}%")
+                    b3.metric("B&H Sharpe", f"{b_m['sharpe_ratio']:.2f}")
+                    b4.metric("B&H Max DD", f"{b_m['max_drawdown_pct']:.2f}%")
+                    b5.metric("B&H Win Rate", f"{b_m['win_rate_pct']:.1f}%")
+                    b6.metric("B&H Trades", f"{b_m['num_trades']}")
+
+                    fig_bt = go.Figure()
+                    strat_eq = bt_res["strategy_equity"]
+                    bh_eq = bt_res["buy_hold_equity"]
+                    fig_bt.add_trace(go.Scatter(
+                        x=strat_eq.index,
+                        y=strat_eq.values,
+                        mode="lines",
+                        name=f"{bt_strategy} ($)",
+                        line=dict(color="#00d4ff", width=2.2),
+                    ))
+                    fig_bt.add_trace(go.Scatter(
+                        x=bh_eq.index,
+                        y=bh_eq.values,
+                        mode="lines",
+                        name="Buy & Hold ($)",
+                        line=dict(color="#ffaa00", width=2, dash="dot"),
+                    ))
+                    fig_bt.update_layout(
+                        title=f"Equity Curve ($10,000 Initial Capital) — {bt_ticker}",
+                        template="plotly_dark",
+                        height=400,
+                        margin=dict(t=45, b=10, l=10, r=10),
+                        yaxis_title="Portfolio Value ($)",
+                        yaxis_tickprefix="$",
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+                    )
+                    st.plotly_chart(fig_bt, use_container_width=True)
+
+                    trade_log = bt_res["trade_log"]
+                    with st.expander(f"📋 Trade Log ({len(trade_log)} trades)", expanded=False):
+                        if trade_log.empty:
+                            st.info("No trades executed during this period with the current parameters.")
+                        else:
+                            log_disp = trade_log.copy()
+                            log_disp["Entry Date"] = pd.to_datetime(log_disp["Entry Date"]).dt.strftime("%Y-%m-%d")
+                            log_disp["Exit Date"] = pd.to_datetime(log_disp["Exit Date"]).dt.strftime("%Y-%m-%d")
+                            styled_log = log_disp.style.format({
+                                "Entry Price": "${:.2f}",
+                                "Exit Price": "${:.2f}",
+                                "Return %": "{:+.2f}%",
+                            })
+                            st.dataframe(styled_log, use_container_width=True, hide_index=True)
 
 else:
     
