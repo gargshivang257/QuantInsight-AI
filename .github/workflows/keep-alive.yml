@@ -1,0 +1,31 @@
+name: Keep Streamlit App Awake
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  workflow_dispatch:       
+
+jobs:
+  wake-up:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Playwright & Chromium
+        run: |
+          pip install playwright
+          playwright install chromium
+
+      - name: Visit App & Wake If Asleep
+        run: |
+          python -c "
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto('https://quantinsight-ai.streamlit.app/', timeout=60000)
+              page.wait_for_timeout(5000)
+              btn = page.get_by_role('button', name='Yes, get this app back up!')
+              if btn.is_visible():
+                  btn.click()
+                  page.wait_for_timeout(45000)
+              browser.close()
+          "
