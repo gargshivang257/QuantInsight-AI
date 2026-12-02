@@ -1,32 +1,79 @@
+
 name: Keep Streamlit App Awake
 
 on:
   schedule:
-   
     - cron: "30 3,9,15,21 * * *"
   workflow_dispatch:
 
 jobs:
   wake-up:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
       - name: Install Playwright & Chromium
         run: |
           pip install playwright
-          playwright install chromium
+          playwright install --with-deps chromium
 
       - name: Visit App & Wake If Asleep
         run: |
-          python -c "
+          python - <<'PY'
           from playwright.sync_api import sync_playwright
+          import time
+
+          URL = "https://quantinsight-ai.streamlit.app/"
+
           with sync_playwright() as p:
-              browser = p.chromium.launch()
+              browser = p.chromium.launch(headless=True)
               page = browser.new_page()
-              page.goto('https://quantinsight-ai.streamlit.app/', timeout=60000)
-              page.wait_for_timeout(5000)
-              btn = page.get_by_role('button', name='Yes, get this app back up!')
-              if btn.is_visible():
-                  btn.click()
-                  page.wait_for_timeout(45000)
+
+              print("Opening Streamlit app...")
+
+              response = page.goto(
+                  URL,
+                  wait_until="domcontentloaded",
+                  timeout=60000
+              )
+
+              print("HTTP status:", response.status if response else "Unknown")
+
+              time.sleep(5)
+
+              print("Page title:", page.title())
+
+              wake_button = page.get_by_role(
+                  "button",
+                  name="Yes, get this app back up!",
+                  exact=True
+              )
+
+              try:
+                  wake_button.wait_for(
+                      state="visible",
+                      timeout=20000
+                  )
+
+                  print("Sleeping app detected!")
+                  print("Clicking wake-up button...")
+
+                  wake_button.click()
+
+                  print("Waiting for app to restart...")
+                  page.wait_for_timeout(60000)
+
+              except Exception:
+                  print("Wake-up button not detected.")
+                  print("The app may already be awake.")
+
+              print("Final page title:", page.title())
+              print("Final URL:", page.url)
+
+              print("Page content preview:")
+              print(page.locator("body").inner_text()[:1000])
+
               browser.close()
-          "
+
+          print("Workflow completed.")
+          PY
