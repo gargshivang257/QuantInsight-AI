@@ -3,7 +3,7 @@ name: Keep Streamlit App Awake
 
 on:
   schedule:
-    - cron: "30 3,9,15,21 * * *"
+    - cron: "37 3,9,15,21 * * *"
   workflow_dispatch:
 
 jobs:
