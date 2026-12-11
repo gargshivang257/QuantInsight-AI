@@ -1,37 +1,37 @@
 {
-  "timestamp": "2026-12-11T20:34:31.534843+00:00",
-  "git_commit": "e97a524",
+  "timestamp": "2026-12-11T22:43:58.795811+00:00",
+  "git_commit": "4cea3f6",
   "python_version": "3.14.4",
   "mode": "offline",
   "iterations": 20,
   "latency_ms": {
     "compute_portfolio_metrics": {
-      "p50": 2.7661,
-      "p95": 3.9431
+      "p50": 5.5502,
+      "p95": 7.1699
     },
     "run_backtest_sma": {
-      "p50": 3.8808,
-      "p95": 4.3027
+      "p50": 6.6447,
+      "p95": 8.5788
     },
     "run_backtest_rsi": {
-      "p50": 5.7656,
-      "p95": 6.788
+      "p50": 7.9596,
+      "p95": 10.5716
     },
     "data_retrieval_uncached": {
-      "p50": 3.7234,
-      "p95": 4.7454
+      "p50": 4.7537,
+      "p95": 5.9186
     },
     "data_retrieval_cached": {
-      "p50": 0.2585,
-      "p95": 0.3484
+      "p50": 0.3228,
+      "p95": 0.4536
     }
   },
   "placeholders": {
-    "monte_carlo_1000_ms": 44.5439,
-    "markowitz_solve_ms": 88.2871,
+    "monte_carlo_1000_ms": 50.6428,
+    "markowitz_solve_ms": 101.158,
     "ledoit_wolf_oos_vol_diff": 0.000133,
-    "hmm_drawdown_reduction_pct": 51.5689,
-    "mlp_vs_ewma_rmse_delta": 0.009063,
+    "hmm_drawdown_reduction_pct": 50.9698,
+    "mlp_vs_ewma_rmse_delta": 0.010414,
     "ai_grounding_pass_rate": 1.0
   }
 }
