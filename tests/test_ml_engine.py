@@ -68,7 +68,8 @@ def test_canonical_regime_ordering_by_volatility():
     # Warmup bars must have NaN probabilities; OOS bars satisfy probability simplex and occupancy invariants
     warmup = regimes[regimes["is_warmup"]]
     oos = regimes[~regimes["is_warmup"]]
-    assert len(warmup) == val["train_observations"]
+    assert len(warmup) == val["initial_train_observations"]
+    assert val["train_observations"] >= val["initial_train_observations"]
     assert len(oos) == val["oos_observations"]
     assert warmup[["p_low_vol", "p_normal", "p_stress"]].isna().all().all()
     assert (warmup["regime_id"] == -1).all()
@@ -288,7 +289,7 @@ def test_hmm_warmup_excluded_from_backtest_and_oos_metrics():
     prices = _make_regime_switching_prices(seed=42)
     res = fit_hmm_regimes(prices, vol_window=10, seed=42)
     regimes = res["regimes"]
-    init_train = res["validation_metrics"]["train_observations"]
+    init_train = res["validation_metrics"]["initial_train_observations"]
 
     assert regimes["is_warmup"].iloc[:init_train].all()
     assert (~regimes["is_warmup"].iloc[init_train:]).all()
@@ -331,3 +332,27 @@ def test_forecast_volatility_mlp_purge_gap_and_short_series_guard():
     first_test_pos = oos_dates.get_loc(first_test_date)
     # At least 25 training samples + 20-day purge gap before first test date
     assert first_test_pos >= 25 + 20
+
+
+def test_hmm_respects_caller_train_fraction_and_short_circuits_constant_series():
+    import warnings
+
+    prices = _make_regime_switching_prices(seed=42).iloc[:210]  # 200 feature obs with vol_window=10
+    res = fit_hmm_regimes(prices, vol_window=10, train_fraction=0.5, refit_step=40, seed=42)
+    vm = res["validation_metrics"]
+    assert vm["initial_train_observations"] == 100
+    assert vm["train_observations"] > vm["initial_train_observations"]
+    assert vm["oos_observations"] == 100
+
+    # Constant series must short-circuit without ConvergenceWarning
+    const_dates = pd.date_range("2025-01-01", periods=80, freq="B")
+    const_prices = pd.Series(100.0, index=const_dates, name="Close")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        const_res = fit_hmm_regimes(const_prices, vol_window=10, seed=42)
+
+    conv_warnings = [w for w in caught if "ConvergenceWarning" in w.category.__name__]
+    assert conv_warnings == []
+    assert const_res["warning"] is not None
+    assert const_res["current_regime"]["regime_label"] == "Low-Vol"
+    assert const_res["current_regime"]["p_low_vol"] == 1.0

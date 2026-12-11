@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -13,6 +14,8 @@ from google.genai import types
 from streamlit.errors import StreamlitSecretNotFoundError
 
 from tools import get_news, get_sentiment, get_stock_metrics
+
+logger = logging.getLogger(__name__)
 
 
 @st.cache_resource
@@ -123,13 +126,13 @@ def _safe_generate(
 
             except json.JSONDecodeError as e:
                 last_error = f"JSON parse failed: {e}"
-                print(f"[agent] JSON parse error ({active_model}) on attempt {attempt + 1}: {e}")
+                logger.warning("[agent] JSON parse error (%s) on attempt %d: %s", active_model, attempt + 1, e)
                 if attempt < max_attempts - 1:
                     time.sleep(2 ** attempt)
 
             except Exception as e:  # noqa: BLE001 — resilient API retry boundary
                 last_error = str(e)
-                print(f"[agent] API error ({active_model}) on attempt {attempt + 1}: {e}")
+                logger.warning("[agent] API error (%s) on attempt %d: %s", active_model, attempt + 1, e)
                 if _extract_http_status_code(e) in _NON_RETRYABLE_HTTP_CODES:
                     return {"error": last_error}
                 if attempt < max_attempts - 1:

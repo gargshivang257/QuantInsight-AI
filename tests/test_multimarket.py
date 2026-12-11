@@ -227,7 +227,9 @@ def test_generate_tearsheet_html_and_markdown_complete_and_escaped():
         stress_results=stress_res,
         mc_results=mc_res,
     )
-    assert "# QuantInsight Pro" in md_out
+    assert "# QuantInsight-AI" in md_out
+    assert "UTC*" in md_out
+    assert "UTC</div>" in html_out
     assert "AAPL" in md_out
     assert "RELIANCE.NS" in md_out
     assert "^NSEI (NIFTY 50)" in md_out

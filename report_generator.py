@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from quant_engine import BENCHMARK_OPTIONS
@@ -80,7 +80,7 @@ def _prepare_tearsheet_context(
     optimization_results: Mapping[str, Any] | None = None,
     stress_results: Sequence[Mapping[str, Any]] | None = None,
     mc_results: Mapping[str, Any] | None = None,
-    title: str = "QuantInsight Pro — Quantitative Portfolio Tear-Sheet",
+    title: str = "QuantInsight-AI — Quantitative Portfolio Tear-Sheet",
 ) -> dict[str, Any]:
     """Normalize portfolio, optimization, stress-test, and data quality fields for rendering."""
     eff_weights_src = portfolio_metrics.get("effective_weights") or {}
@@ -285,7 +285,7 @@ def _prepare_tearsheet_context(
 
     return {
         "title": title,
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "tickers": ticker_list,
         "weights": norm_weights,
         "benchmark_symbol": bench_symbol,
@@ -313,7 +313,7 @@ def generate_tearsheet_html(
     optimization_results: Mapping[str, Any] | None = None,
     stress_results: Sequence[Mapping[str, Any]] | None = None,
     mc_results: Mapping[str, Any] | None = None,
-    title: str = "QuantInsight Pro — Quantitative Portfolio Tear-Sheet",
+    title: str = "QuantInsight-AI — Quantitative Portfolio Tear-Sheet",
 ) -> str:
     """Compile a self-contained, printable HTML Quant Tear-Sheet."""
     ctx = _prepare_tearsheet_context(
@@ -626,7 +626,7 @@ def generate_tearsheet_markdown(
     optimization_results: Mapping[str, Any] | None = None,
     stress_results: Sequence[Mapping[str, Any]] | None = None,
     mc_results: Mapping[str, Any] | None = None,
-    title: str = "QuantInsight Pro — Quantitative Portfolio Tear-Sheet",
+    title: str = "QuantInsight-AI — Quantitative Portfolio Tear-Sheet",
 ) -> str:
     """Compile a Markdown Quant Tear-Sheet."""
     ctx = _prepare_tearsheet_context(
