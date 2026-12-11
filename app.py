@@ -4,15 +4,16 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import html
 import time
 from datetime import datetime
 from datetime import time as dtime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objs as go
-import pytz
 import streamlit as st
 
 from agent import run_portfolio_analysis, run_quant_agent
@@ -43,48 +44,536 @@ from tools import (
     get_stock_metrics,
 )
 
+INSTITUTIONAL_PALETTE = ["#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"]
+
+UI_REGIME_COLORS: dict[str, tuple[str, str]] = {
+    "Low-Vol": ("#10B981", "16, 185, 129"),
+    "Normal": ("#F59E0B", "245, 158, 11"),
+    "High-Vol Stress": ("#EF4444", "239, 68, 68"),
+}
+
+PORTFOLIO_PRESETS: dict[str, dict[str, object]] = {
+    "US Tech Core": {
+        "tickers": ["AAPL", "MSFT", "NVDA", "GOOGL"],
+        "weights": {"AAPL": 30.0, "MSFT": 25.0, "NVDA": 25.0, "GOOGL": 20.0},
+        "benchmark": "SPY",
+    },
+    "NIFTY 50 Leaders": {
+        "tickers": ["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS"],
+        "weights": {"RELIANCE.NS": 30.0, "TCS.NS": 25.0, "HDFCBANK.NS": 25.0, "INFY.NS": 20.0},
+        "benchmark": "^NSEI",
+    },
+    "Global Diversified": {
+        "tickers": ["SPY", "QQQ", "GLD", "TLT"],
+        "weights": {"SPY": 40.0, "QQQ": 25.0, "GLD": 15.0, "TLT": 20.0},
+        "benchmark": "SPY",
+    },
+}
+
 st.set_page_config(
-    page_title="QuantInsight | Pro Terminal",
+    page_title="QuantInsight | Institutional Terminal",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-st.markdown("""
-    <style>
-    /* Main Background & Font */
-    .main { background-color: #0e1117; font-family: 'Inter', sans-serif; }
+_TERMINAL_CSS = "\n".join(
+    line.strip()
+    for line in """
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+html, body, [class*="css"], .stApp {
+    background-color: #0B0E14;
+    color: #E5E7EB;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+.block-container {
+    padding-top: 1.25rem !important;
+    padding-bottom: 2.25rem !important;
+    max-width: 100%;
+}
+#MainMenu { visibility: hidden; }
+footer { visibility: hidden; }
+.stDeployButton, [data-testid="stDeployButton"], .stAppDeployButton { display: none !important; }
+[data-testid="stDecoration"] { display: none !important; }
+header[data-testid="stHeader"] { background: transparent !important; }
+[data-testid="stMetricValue"],
+[data-testid="stMetricDelta"],
+[data-testid="stDataFrame"],
+.mono-num {
+    font-family: 'JetBrains Mono', monospace !important;
+    font-variant-numeric: tabular-nums !important;
+}
+.terminal-header {
+    background: #111622;
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+    padding: 12px 18px;
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+.terminal-brand {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+}
+.terminal-title {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 1.25rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #F9FAFB;
+    margin: 0;
+}
+.terminal-subtitle {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #6B7280;
+}
+.terminal-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+.meta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    background: #0B0E14;
+    border: 1px solid #1F2937;
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    font-weight: 500;
+    color: #D1D5DB;
+}
+.meta-pill-label {
+    color: #6B7280;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+@keyframes pulse-emerald {
+    0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
+    70% { box-shadow: 0 0 0 6px rgba(16, 185, 129, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+@keyframes pulse-amber {
+    0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65); }
+    70% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+}
+@keyframes pulse-crimson {
+    0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.65); }
+    70% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+}
+@keyframes pulse-blue {
+    0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.65); }
+    70% { box-shadow: 0 0 0 6px rgba(59, 130, 246, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+}
+.status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    background: #0B0E14;
+    border: 1px solid #1F2937;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+.status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+}
+.pulse-emerald { animation: pulse-emerald 2s infinite; }
+.pulse-amber { animation: pulse-amber 2s infinite; }
+.pulse-crimson { animation: pulse-crimson 2s infinite; }
+.pulse-blue { animation: pulse-blue 2s infinite; }
+.ticker-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+.ticker-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    background: #111622;
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+    padding: 7px 12px;
+    transition: border-color 0.18s ease, transform 0.18s ease;
+}
+.ticker-pill:hover {
+    border-color: #3B82F6;
+    transform: translateY(-1px);
+}
+.ticker-symbol {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    font-weight: 700;
+    color: #F3F4F6;
+    letter-spacing: 0.03em;
+}
+.ticker-price {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    font-weight: 500;
+    color: #D1D5DB;
+}
+.ticker-chg {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+}
+.ticker-chg-pos {
+    color: #10B981;
+    background: rgba(16, 185, 129, 0.12);
+}
+.ticker-chg-neg {
+    color: #EF4444;
+    background: rgba(239, 68, 68, 0.12);
+}
+.ticker-chg-na {
+    color: #9CA3AF;
+    background: rgba(156, 163, 175, 0.10);
+}
+div[data-testid="stMetric"] {
+    background: #111622;
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+    padding: 14px 16px;
+    transition: all 0.2s ease;
+}
+div[data-testid="stMetric"]:hover {
+    border-color: #3B82F6;
+    transform: translateY(-2px);
+    box-shadow: 0 4px 16px rgba(59, 130, 246, 0.10);
+}
+div[data-testid="stMetricLabel"] p,
+div[data-testid="stMetricLabel"] {
+    font-size: 11px !important;
+    font-weight: 600 !important;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #9CA3AF !important;
+}
+div[data-testid="stMetricValue"] {
+    font-size: 1.4rem !important;
+    font-weight: 600 !important;
+    color: #F9FAFB !important;
+}
+div[data-testid="stMetricDelta"] {
+    font-size: 12px !important;
+}
+.stTabs [data-baseweb="tab-list"] {
+    gap: 4px;
+    border-bottom: 1px solid #1F2937;
+    background-color: transparent;
+    padding-bottom: 0;
+}
+.stTabs [data-baseweb="tab"] {
+    height: 40px;
+    padding: 8px 14px;
+    background-color: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: #9CA3AF;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.stTabs [data-baseweb="tab"]:hover {
+    color: #E5E7EB;
+    background-color: rgba(31, 41, 55, 0.35);
+}
+.stTabs [aria-selected="true"] {
+    color: #F9FAFB !important;
+    border-bottom: 2px solid #3B82F6 !important;
+    font-weight: 600 !important;
+}
+.stTabs [data-baseweb="tab-highlight"] {
+    background-color: #3B82F6 !important;
+}
+section[data-testid="stSidebar"] {
+    background-color: #111622;
+    border-right: 1px solid #1F2937;
+}
+section[data-testid="stSidebar"] .stTextInput input,
+section[data-testid="stSidebar"] .stNumberInput input,
+.stTextInput input,
+.stNumberInput input {
+    background-color: #0B0E14 !important;
+    border: 1px solid #1F2937 !important;
+    border-radius: 6px !important;
+    color: #E5E7EB !important;
+    font-family: 'JetBrains Mono', monospace !important;
+    font-variant-numeric: tabular-nums;
+}
+section[data-testid="stSidebar"] .stTextInput input:focus,
+section[data-testid="stSidebar"] .stNumberInput input:focus,
+.stTextInput input:focus,
+.stNumberInput input:focus {
+    border-color: #3B82F6 !important;
+    box-shadow: 0 0 0 1px #3B82F6 !important;
+}
+[data-baseweb="select"] > div {
+    background-color: #0B0E14 !important;
+    border-color: #1F2937 !important;
+    border-radius: 6px !important;
+}
+.stButton > button, .stDownloadButton > button {
+    background-color: #161B26;
+    color: #E5E7EB;
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    transition: all 0.15s ease;
+}
+.stButton > button:hover, .stDownloadButton > button:hover {
+    border-color: #3B82F6;
+    color: #F9FAFB;
+    background-color: #1B2333;
+}
+.stButton > button[kind="primary"] {
+    background-color: #3B82F6;
+    border-color: #3B82F6;
+    color: #FFFFFF;
+    letter-spacing: 0.06em;
+}
+.stButton > button[kind="primary"]:hover {
+    background-color: #2563EB;
+    border-color: #2563EB;
+}
+[data-testid="stExpander"] {
+    background-color: #111622;
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+}
+[data-testid="stDataFrame"] {
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+    overflow: hidden;
+}
+.section-kicker {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #6B7280;
+    margin-bottom: 6px;
+}
+.status-low  { color: #10B981; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
+.status-mod  { color: #F59E0B; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
+.status-high { color: #EF4444; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
+.welcome-panel {
+    background: #111622;
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+    padding: 20px 22px;
+    margin-top: 8px;
+}
+.welcome-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+}
+.welcome-card {
+    background: #0B0E14;
+    border: 1px solid #1F2937;
+    border-radius: 6px;
+    padding: 12px 14px;
+}
+.welcome-card-title {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #3B82F6;
+    margin-bottom: 4px;
+}
+.welcome-card-desc {
+    font-size: 13px;
+    color: #9CA3AF;
+    line-height: 1.45;
+}
+""".splitlines()
+    if line.strip()
+)
+st.html(f"<style>{_TERMINAL_CSS}</style>")
 
-    /* Metric Card Styling */
-    .stMetric {
-        background: rgba(255, 255, 255, 0.05);
-        padding: 15px;
-        border-radius: 10px;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        transition: transform 0.3s ease;
+
+def style_plotly_chart(
+    fig: go.Figure,
+    title: str | None = None,
+    show_ranges: bool = False,
+) -> go.Figure:
+    """Apply institutional dark-slate styling, unified crosshairs, and optional range buttons."""
+    layout_kwargs: dict[str, object] = {
+        "template": "plotly_dark",
+        "paper_bgcolor": "#111622",
+        "plot_bgcolor": "#0B0E14",
+        "colorway": INSTITUTIONAL_PALETTE,
+        "font": {
+            "family": "Inter, sans-serif",
+            "color": "#E5E7EB",
+            "size": 12,
+        },
+        "hovermode": "x unified",
+        "hoverlabel": {
+            "bgcolor": "#161B26",
+            "bordercolor": "#374151",
+            "font": {
+                "family": "JetBrains Mono, monospace",
+                "color": "#F3F4F6",
+                "size": 11,
+            },
+        },
+        "legend_font": {
+            "family": "Inter, sans-serif",
+            "color": "#9CA3AF",
+            "size": 11,
+        },
+        "legend_bgcolor": "rgba(17, 22, 34, 0.0)",
     }
-    .stMetric:hover { transform: translateY(-5px); border-color: #00d4ff; }
+    if title is not None:
+        layout_kwargs["title"] = {
+            "text": title,
+            "font": {"family": "Inter, sans-serif", "color": "#F3F4F6", "size": 14},
+            "x": 0.01,
+            "xanchor": "left",
+            "y": 0.96,
+        }
+    fig.update_layout(**layout_kwargs)
+    fig.update_xaxes(
+        gridcolor="#1F2937",
+        zerolinecolor="#1F2937",
+        tickfont={"family": "JetBrains Mono, monospace", "color": "#9CA3AF", "size": 11},
+        title_font={"family": "Inter, sans-serif", "color": "#9CA3AF", "size": 11},
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikecolor="#4B5563",
+        spikethickness=1,
+        spikedash="dot",
+    )
+    fig.update_yaxes(
+        gridcolor="#1F2937",
+        zerolinecolor="#1F2937",
+        tickfont={"family": "JetBrains Mono, monospace", "color": "#9CA3AF", "size": 11},
+        title_font={"family": "Inter, sans-serif", "color": "#9CA3AF", "size": 11},
+    )
+    if show_ranges:
+        fig.update_xaxes(
+            rangeselector={
+                "bgcolor": "#161B26",
+                "activecolor": "#3B82F6",
+                "bordercolor": "#374151",
+                "borderwidth": 1,
+                "y": 1.02,
+                "x": 0.0,
+                "font": {"family": "JetBrains Mono, monospace", "color": "#E5E7EB", "size": 10},
+                "buttons": [
+                    {"count": 1, "label": "1M", "step": "month", "stepmode": "backward"},
+                    {"count": 3, "label": "3M", "step": "month", "stepmode": "backward"},
+                    {"count": 6, "label": "6M", "step": "month", "stepmode": "backward"},
+                    {"count": 1, "label": "1Y", "step": "year", "stepmode": "backward"},
+                    {"step": "all", "label": "ALL"},
+                ],
+            }
+        )
+    return fig
 
-    /* Header Gradient */
-    .header-text {
-        font-weight: 800;
-        background: -webkit-linear-gradient(#00d4ff, #005fb8);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        font-size: 42px;
-        line-height: 1.1;
+
+def _status_pill_html(
+    label: str,
+    color_hex: str,
+    rgb_str: str,
+    pulsing: bool = True,
+) -> str:
+    pulse_map = {
+        "#10B981": "pulse-emerald",
+        "#F59E0B": "pulse-amber",
+        "#EF4444": "pulse-crimson",
+        "#3B82F6": "pulse-blue",
     }
+    pulse_cls = pulse_map.get(color_hex.upper(), "pulse-blue") if pulsing else ""
+    dot_cls = f"status-dot {pulse_cls}".strip()
+    return (
+        f"<span class='status-pill' style='border-color:{color_hex}44;'>"
+        f"<span class='{dot_cls}' style='background:{color_hex};'></span>"
+        f"<span style='color:{color_hex};'>{html.escape(label)}</span>"
+        f"</span>"
+    )
 
-    /* Status Labels */
-    .status-low  { color: #00ff88; font-weight: bold; }
-    .status-mod  { color: #ffaa00; font-weight: bold; }
-    .status-high { color: #ff4b4b; font-weight: bold; }
 
-    /* Sidebar override — keep accent consistent */
-    section[data-testid="stSidebar"] {
-        background-color: #161b22;
-    }
-    </style>
-    """, unsafe_allow_html=True)
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_ticker_quote(ticker: str) -> dict[str, float] | None:
+    hist = get_stock_history(ticker, period="5d")
+    if hist.empty or "Close" not in hist.columns:
+        return None
+    closes = hist["Close"].dropna()
+    if closes.empty:
+        return None
+    latest = float(closes.iloc[-1])
+    if len(closes) >= 2 and float(closes.iloc[-2]) != 0.0:
+        prev = float(closes.iloc[-2])
+        pct_change = ((latest - prev) / prev) * 100.0
+    else:
+        pct_change = 0.0
+    return {"price": latest, "pct_change": pct_change}
+
+
+def _render_ticker_strip(tickers: list[str]) -> None:
+    if not tickers:
+        return
+    pills: list[str] = []
+    for ticker in tickers[:10]:
+        quote = _cached_ticker_quote(ticker)
+        currency = "₹" if ticker.endswith((".NS", ".BO")) else "$"
+        if quote is None:
+            price_str = "N/A"
+            chg_str = "--"
+            chg_cls = "ticker-chg-na"
+        else:
+            price_str = f"{currency}{quote['price']:,.2f}"
+            chg_val = quote["pct_change"]
+            chg_str = f"{chg_val:+.2f}%"
+            chg_cls = "ticker-chg-pos" if chg_val >= 0 else "ticker-chg-neg"
+        pills.append(
+            "<div class='ticker-pill'>"
+            f"<span class='ticker-symbol'>{html.escape(ticker)}</span>"
+            f"<span class='ticker-price'>{html.escape(price_str)}</span>"
+            f"<span class='ticker-chg {chg_cls}'>{html.escape(chg_str)}</span>"
+            "</div>"
+        )
+    st.html(f"<div class='ticker-strip'>{''.join(pills)}</div>")
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -114,20 +603,26 @@ def _cached_vol_forecast(
         return None
 
 
-def _now_et() -> datetime:
-    return datetime.now(pytz.timezone("US/Eastern"))
-
-
-def _market_status(now_et: datetime | None = None) -> str:
-    if now_et is None:
-        now_et = _now_et()
-    market_open  = dtime(9, 30)
-    market_close = dtime(16, 0)
-    is_open = (
-        now_et.weekday() < 5 and
-        market_open <= now_et.time() < market_close
+def _get_market_session(
+    benchmark: str,
+    tickers: list[str],
+) -> tuple[str, str, bool]:
+    """Return (formatted session timestamp, market status label, is_open) for US or India."""
+    is_india = benchmark == "^NSEI" or (
+        bool(tickers) and all(t.endswith((".NS", ".BO")) for t in tickers)
     )
-    return "OPEN" if is_open else "CLOSED"
+    if is_india:
+        now_local = datetime.now(ZoneInfo("Asia/Kolkata"))
+        session_str = f"{now_local.strftime('%Y-%m-%d %H:%M')} IST"
+        is_open = now_local.weekday() < 5 and dtime(9, 15) <= now_local.time() < dtime(15, 30)
+        status_label = "NSE/IST OPEN" if is_open else "NSE/IST CLOSED"
+        return session_str, status_label, is_open
+
+    now_local = datetime.now(ZoneInfo("America/New_York"))
+    session_str = f"{now_local.strftime('%Y-%m-%d %H:%M')} ET"
+    is_open = now_local.weekday() < 5 and dtime(9, 30) <= now_local.time() < dtime(16, 0)
+    status_label = "US/ET OPEN" if is_open else "US/ET CLOSED"
+    return session_str, status_label, is_open
 
 
 def _reset_equal_weights(tickers: list[str]) -> None:
@@ -143,6 +638,22 @@ def _apply_max_sharpe_weights(weights_map: dict[str, float]) -> None:
         st.session_state[f"weight_{ticker}"] = round(float(weight) * 100.0, 2)
 
 
+def _apply_preset(preset_name: str) -> None:
+    preset = PORTFOLIO_PRESETS.get(preset_name)
+    if not preset:
+        return
+    tickers = list(preset["tickers"])  # type: ignore[arg-type]
+    weights = dict(preset["weights"])  # type: ignore[arg-type]
+    benchmark = str(preset["benchmark"])
+    st.session_state["tickers_input"] = ", ".join(tickers)
+    st.session_state["selected_benchmark"] = benchmark
+    st.session_state["risk_free_rate_pct"] = round(
+        get_default_risk_free_rate(benchmark) * 100.0, 2
+    )
+    for t in tickers:
+        st.session_state[f"weight_{t}"] = float(weights.get(t, round(100.0 / len(tickers), 2)))
+
+
 def _on_benchmark_change() -> None:
     sel = st.session_state.get("selected_benchmark", "SPY")
     st.session_state["risk_free_rate_pct"] = round(
@@ -150,6 +661,7 @@ def _on_benchmark_change() -> None:
     )
 
 
+st.session_state.setdefault("tickers_input", "AAPL, TSLA, NVDA")
 st.session_state.setdefault("selected_benchmark", "SPY")
 st.session_state.setdefault(
     "risk_free_rate_pct",
@@ -158,12 +670,28 @@ st.session_state.setdefault(
 
 
 with st.sidebar:
-    st.markdown("## 📈 QuantInsight")
-    st.markdown("<h2 style='color:#00d4ff;'>Terminal Config</h2>", unsafe_allow_html=True)
+    st.html(
+        "<div style='font-family:JetBrains Mono,monospace;font-size:15px;font-weight:700;"
+        "letter-spacing:0.12em;color:#F9FAFB;margin-bottom:2px;'>QUANTINSIGHT</div>"
+        "<div style='font-size:11px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;"
+        "color:#3B82F6;margin-bottom:14px;'>Terminal Configuration</div>"
+    )
+
+    st.html("<div class='section-kicker'>Quick-Load Presets</div>")
+    for preset_name in PORTFOLIO_PRESETS:
+        st.button(
+            preset_name,
+            key=f"preset_{preset_name}",
+            use_container_width=True,
+            on_click=_apply_preset,
+            args=(preset_name,),
+        )
+
+    st.markdown("---")
 
     tickers_input = st.text_input(
         "Asset Tickers",
-        value="AAPL, TSLA, NVDA",
+        key="tickers_input",
         help="Comma-separated tickers (e.g. AAPL, NVDA, RELIANCE.NS, BTC-USD)",
     )
     timeframe = st.select_slider(
@@ -193,14 +721,14 @@ with st.sidebar:
     sidebar_tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
     raw_weights: dict[str, float] = {}
     if sidebar_tickers:
-        with st.expander("⚖️ Portfolio Weights", expanded=True):
+        with st.expander("Portfolio Weights", expanded=True):
             default_w = round(100.0 / len(sidebar_tickers), 2)
             for t in sidebar_tickers:
+                st.session_state.setdefault(f"weight_{t}", default_w)
                 raw_weights[t] = st.number_input(
                     f"{t} weight",
                     min_value=0.0,
                     max_value=100.0,
-                    value=default_w,
                     step=5.0,
                     key=f"weight_{t}",
                 )
@@ -220,36 +748,57 @@ with st.sidebar:
                 st.caption("All weights 0 — defaulting to equal weights.")
 
     st.markdown("---")
-    analyze_btn = st.button("⚡ EXECUTE ANALYSIS", use_container_width=True, type="primary")
+    analyze_btn = st.button("EXECUTE ANALYSIS", use_container_width=True, type="primary")
 
     st.markdown("---")
-   
+
     st.caption(
-        "⚠️ **Not financial advice.** This tool is for educational and "
+        "**Not financial advice.** This tool is for educational and "
         "research purposes only. Do not make investment decisions based solely "
         "on this output."
     )
 
 
-col_h1, col_h2 = st.columns([2, 1])
-with col_h1:
-    st.markdown('<p class="header-text">QuantInsight Pro</p>', unsafe_allow_html=True)
+session_str, mkt_label, mkt_is_open = _get_market_session(selected_benchmark, sidebar_tickers)
+mkt_color = "#10B981" if mkt_is_open else "#EF4444"
+mkt_rgb = "16, 185, 129" if mkt_is_open else "239, 68, 68"
+mkt_pill = _status_pill_html(mkt_label, mkt_color, mkt_rgb, pulsing=mkt_is_open)
 
-    now_et = _now_et()
-    mkt_status = _market_status(now_et)
-    mkt_color  = "#00ff88" if mkt_status == "OPEN" else "#ff4b4b"
-    st.markdown(
-        f"**Session:** `{now_et.strftime('%Y-%m-%d %H:%M')} ET` &nbsp;|&nbsp; "
-        f"**Market:** <span style='color:{mkt_color};font-weight:bold;'>{mkt_status}</span>",
-        unsafe_allow_html=True,
+st.html(
+    "".join(
+        [
+            "<div class='terminal-header'>",
+            "<div class='terminal-brand'>",
+            "<span class='terminal-title'>QUANTINSIGHT</span>",
+            "<span class='terminal-subtitle'>Quantitative Portfolio &amp; Risk Terminal</span>",
+            "</div>",
+            "<div class='terminal-meta'>",
+            "<span class='meta-pill'>",
+            "<span class='meta-pill-label'>Benchmark</span>",
+            f"<span>{html.escape(selected_benchmark)}</span>",
+            "<span style='color:#374151;'>|</span>",
+            "<span class='meta-pill-label'>Rf</span>",
+            f"<span>{risk_free_rate_pct:.2f}%</span>",
+            "</span>",
+            "<span class='meta-pill'>",
+            "<span class='meta-pill-label'>Session</span>",
+            f"<span>{html.escape(session_str)}</span>",
+            "</span>",
+            mkt_pill,
+            "</div>",
+            "</div>",
+        ]
     )
+)
+
+_render_ticker_strip(sidebar_tickers)
 
 
 if analyze_btn:
-   
+
     raw = tickers_input.strip()
     if not raw:
-        st.toast("Error: No tickers provided", icon="❌")
+        st.toast("Error: No tickers provided")
       
     else:
         ticker_list = [t.strip().upper() for t in raw.split(",") if t.strip()]
@@ -322,7 +871,7 @@ if "results_df" in st.session_state:
     cached_tf    = st.session_state.get("timeframe", timeframe)
 
    
-    st.markdown("### 📊 Portfolio Intelligence")
+    st.markdown("### Portfolio Intelligence")
     m1, m2, m3, m4 = st.columns(4)
 
     avg_risk   = df["Risk Score"].mean()
@@ -331,7 +880,7 @@ if "results_df" in st.session_state:
     m1.metric("Coverage",        f"{len(df)} assets")
     m2.metric("Mean RSI",        f"{df['RSI'].mean():.2f}", delta_color=risk_color)
     m3.metric("Aggregate Risk",  f"{avg_risk:.1f}%")
-    m4.metric("Engine Latency",  f"{latency:.1f}s")   # QW-3: real value
+    m4.metric("Engine Latency",  f"{latency:.1f}s")
 
     # Pre-compute portfolio metrics & correlation matrix once for AI Synthesis + Portfolio Risk tabs
     prices_dict = {}
@@ -397,10 +946,10 @@ if "results_df" in st.session_state:
 
     if data_quality:
         for dq_warn in data_quality.get("warnings", []):
-            st.warning(f"⚠️ **Data Integrity Guardrail:** {dq_warn}")
+            st.warning(f"**Data Integrity Guardrail:** {dq_warn}")
         if not data_quality.get("warnings") and data_quality.get("dropped_dates_count", 0) > 0:
             st.info(
-                f"ℹ️ Calendar alignment ({data_quality['method']}): "
+                f"Calendar alignment ({data_quality['method']}): "
                 f"{data_quality['aligned_rows']} aligned trading days "
                 f"({data_quality['dropped_dates_count']} non-overlapping dates dropped)."
             )
@@ -409,13 +958,13 @@ if "results_df" in st.session_state:
 
     tab_market, tab_tech, tab_ai, tab_risk, tab_opt, tab_regime, tab_backtest = st.tabs(
         [
-            "📈 Market View",
-            "📉 Technical Terminal",
-            "🤖 AI Quant Reasoning",
-            "📊 Portfolio Risk",
-            "🧪 Portfolio Optimization & Risk Lab",
-            "🧠 Market Regime Lab (HMM)",
-            "⏪ Strategy Backtest",
+            "Market View",
+            "Technical Terminal",
+            "AI Quant Reasoning",
+            "Portfolio Risk",
+            "Portfolio Optimization & Risk Lab",
+            "Market Regime Lab (HMM)",
+            "Strategy Backtest",
         ]
     )
 
@@ -436,26 +985,24 @@ if "results_df" in st.session_state:
 
         with col_risk:
             fig_risk = px.bar(
-                df, x="Ticker", y="Risk Score",
+                df,
+                x="Ticker",
+                y="Risk Score",
                 color="Risk Score",
-                color_continuous_scale="RdYlGn_r",
-                title="Risk Exposure Index",
+                color_continuous_scale=[[0.0, "#10B981"], [0.5, "#F59E0B"], [1.0, "#EF4444"]],
             )
+            style_plotly_chart(fig_risk, title="Risk Exposure Index", show_ranges=False)
             fig_risk.update_layout(
-                template="plotly_dark",
-                height=300,
-                margin={"t": 40, "b": 0, "l": 0, "r": 0},
-                coloraxis_colorbar={"title": "Risk Score"},
+                height=320,
+                margin={"t": 48, "b": 10, "l": 10, "r": 10},
+                coloraxis_colorbar={"title": "Score"},
             )
             st.plotly_chart(fig_risk, use_container_width=True)
 
     with tab_tech:
         st.markdown("**High-Fidelity Price Action**")
         for i, ticker in enumerate(df["Ticker"]):
-            
             with st.expander(f"TECHNICAL CHART: {ticker}", expanded=(i == 0)):
-
-                
                 hist = get_stock_history(ticker, period=cached_tf)
 
                 if hist.empty:
@@ -464,41 +1011,48 @@ if "results_df" in st.session_state:
 
                 fig = go.Figure(data=[go.Candlestick(
                     x=hist.index,
-                    open=hist["Open"], high=hist["High"],
-                    low=hist["Low"],   close=hist["Close"],
+                    open=hist["Open"],
+                    high=hist["High"],
+                    low=hist["Low"],
+                    close=hist["Close"],
+                    increasing_line_color="#10B981",
+                    decreasing_line_color="#EF4444",
+                    increasing_fillcolor="rgba(16, 185, 129, 0.7)",
+                    decreasing_fillcolor="rgba(239, 68, 68, 0.7)",
                     name="Price",
                 )])
 
-                
                 if len(hist) >= 20:
                     fig.add_trace(go.Scatter(
                         x=hist.index,
                         y=hist["Close"].rolling(window=20).mean(),
-                        line={"color": "#00d4ff", "width": 1.5},
+                        line={"color": "#3B82F6", "width": 1.6},
                         name="MA20",
                     ))
 
-             
                 if len(hist) >= 50:
                     fig.add_trace(go.Scatter(
                         x=hist.index,
                         y=hist["Close"].rolling(window=50).mean(),
-                        line={"color": "#ffaa00", "width": 1.5, "dash": "dot"},
+                        line={"color": "#F59E0B", "width": 1.6, "dash": "dot"},
                         name="MA50",
                     ))
 
+                style_plotly_chart(
+                    fig,
+                    title=f"{ticker} Price Action ({cached_tf})",
+                    show_ranges=True,
+                )
                 fig.update_layout(
-                    template="plotly_dark",
                     xaxis_rangeslider_visible=False,
-                    height=420,
-                    margin={"t": 10, "b": 0, "l": 10, "r": 10},
-                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                    height=440,
+                    margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                 )
                 st.plotly_chart(fig, use_container_width=True)
 
-   
     with tab_ai:
-        st.markdown("### 🧠 Portfolio-Level Grounded Synthesis")
+        st.markdown("### Portfolio-Level Grounded Synthesis")
         portfolio_out = None
         if portfolio_metrics is None:
             st.warning("Insufficient overlapping historical data to generate portfolio-level AI synthesis.")
@@ -536,22 +1090,21 @@ if "results_df" in st.session_state:
 
             portfolio_out = st.session_state["portfolio_analysis"]
             p_verdict = portfolio_out.get("portfolio_verdict", "BALANCED")
-            verdict_colors = {
-                "BALANCED": "#00ff88",
-                "DEFENSIVE": "#00d4ff",
-                "CONCENTRATED": "#ffaa00",
-                "AGGRESSIVE": "#ff4b4b",
+            verdict_styles = {
+                "BALANCED": ("#10B981", "16, 185, 129"),
+                "DEFENSIVE": ("#3B82F6", "59, 130, 246"),
+                "CONCENTRATED": ("#F59E0B", "245, 158, 11"),
+                "AGGRESSIVE": ("#EF4444", "239, 68, 68"),
             }
-            v_color = verdict_colors.get(p_verdict, "#00d4ff")
+            v_color, v_rgb = verdict_styles.get(p_verdict, ("#3B82F6", "59, 130, 246"))
+            v_pill = _status_pill_html(p_verdict, v_color, v_rgb, pulsing=False)
 
             st.markdown(
-                f"**Portfolio Verdict:** "
-                f"<span style='background:{v_color}22; color:{v_color}; border:1px solid {v_color}; "
-                f"padding:2px 10px; border-radius:6px; font-weight:700;'>{p_verdict}</span>",
+                f"**Portfolio Verdict:** &nbsp; {v_pill}",
                 unsafe_allow_html=True,
             )
             if portfolio_out.get("fallback"):
-                st.caption("⚠️ Grounded heuristic fallback (AI API unavailable)")
+                st.caption("Grounded heuristic fallback (AI API unavailable)")
 
             st.info(f"**Executive Summary:** {portfolio_out.get('executive_summary', '—')}")
             st.markdown(
@@ -568,7 +1121,6 @@ if "results_df" in st.session_state:
         ticker_commentary = portfolio_out.get("ticker_commentary", {}) if portfolio_out else {}
 
         for ticker in df["Ticker"]:
-            
             st.markdown(f"#### Analysis Report: {ticker}")
             c1, c2 = st.columns([1, 2])
 
@@ -582,7 +1134,6 @@ if "results_df" in st.session_state:
             label        = "SAFE"       if score < 40 else "CAUTION"    if score < 70 else "DANGER"
 
             with c1:
-              
                 st.markdown(
                     f"**Risk Score:** <span class='{status_class}'>{score}%</span>",
                     unsafe_allow_html=True,
@@ -596,7 +1147,7 @@ if "results_df" in st.session_state:
                     unsafe_allow_html=True,
                 )
                 if is_fallback:
-                    st.caption("⚠️ Heuristic fallback (AI API unavailable)")
+                    st.caption("Heuristic fallback (AI API unavailable)")
 
                 st.write("**Recent News:**")
                 news_items = get_news_items(ticker)
@@ -612,13 +1163,13 @@ if "results_df" in st.session_state:
                 else:
                     news_txt = df[df["Ticker"] == ticker]["News"].values[0]
                     if isinstance(news_txt, str) and news_txt.strip():
-                        for line in [l.strip() for l in news_txt.split(". ") if len(l.strip()) > 15][:5]:
+                        for line in [ln.strip() for ln in news_txt.split(". ") if len(ln.strip()) > 15][:5]:
                             st.caption(f"• {line}")
                     else:
                         st.caption("No news available.")
 
             with c2:
-                st.markdown("**🤖 AI Intelligence Feed**")
+                st.markdown("**AI Intelligence Feed**")
                 role_note = ticker_commentary.get(ticker)
                 if reasoning:
                     feed_body = (
@@ -678,7 +1229,7 @@ if "results_df" in st.session_state:
                         y=port_cum.values,
                         mode="lines",
                         name="Portfolio",
-                        line={"color": "#00d4ff", "width": 2},
+                        line={"color": "#3B82F6", "width": 2.2},
                     ))
                     if metrics["benchmark_cumulative_returns"] is not None:
                         bench_cum = metrics["benchmark_cumulative_returns"] * 100
@@ -687,15 +1238,18 @@ if "results_df" in st.session_state:
                             y=bench_cum.values,
                             mode="lines",
                             name=selected_benchmark,
-                            line={"color": "#ffaa00", "width": 2, "dash": "dot"},
+                            line={"color": "#F59E0B", "width": 1.8, "dash": "dot"},
                         ))
-                    fig_cum.update_layout(
+                    style_plotly_chart(
+                        fig_cum,
                         title=f"Cumulative Return: Portfolio vs {selected_benchmark} (%)",
-                        template="plotly_dark",
-                        height=360,
-                        margin={"t": 40, "b": 10, "l": 10, "r": 10},
+                        show_ranges=True,
+                    )
+                    fig_cum.update_layout(
+                        height=380,
+                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
                         yaxis_title="Return (%)",
-                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                     )
                     st.plotly_chart(fig_cum, use_container_width=True)
 
@@ -708,14 +1262,17 @@ if "results_df" in st.session_state:
                         mode="lines",
                         fill="tozeroy",
                         name="Drawdown",
-                        line={"color": "#ff4b4b", "width": 1.5},
-                        fillcolor="rgba(255, 75, 75, 0.25)",
+                        line={"color": "#EF4444", "width": 1.6},
+                        fillcolor="rgba(239, 68, 68, 0.18)",
                     ))
-                    fig_dd.update_layout(
+                    style_plotly_chart(
+                        fig_dd,
                         title="Underwater Drawdown (%)",
-                        template="plotly_dark",
-                        height=360,
-                        margin={"t": 40, "b": 10, "l": 10, "r": 10},
+                        show_ranges=True,
+                    )
+                    fig_dd.update_layout(
+                        height=380,
+                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
                         yaxis_title="Drawdown (%)",
                     )
                     st.plotly_chart(fig_dd, use_container_width=True)
@@ -724,20 +1281,23 @@ if "results_df" in st.session_state:
                 fig_corr = px.imshow(
                     corr_df,
                     text_auto=".2f",
-                    color_continuous_scale="RdBu_r",
+                    color_continuous_scale=[[0.0, "#EF4444"], [0.5, "#111622"], [1.0, "#3B82F6"]],
                     zmin=-1,
                     zmax=1,
+                )
+                style_plotly_chart(
+                    fig_corr,
                     title="Asset Return Correlation Matrix",
+                    show_ranges=False,
                 )
                 fig_corr.update_layout(
-                    template="plotly_dark",
-                    height=380,
-                    margin={"t": 40, "b": 10, "l": 10, "r": 10},
+                    height=390,
+                    margin={"t": 48, "b": 12, "l": 12, "r": 12},
                 )
                 st.plotly_chart(fig_corr, use_container_width=True)
 
     with tab_opt:
-        st.markdown("### 🧪 Portfolio Optimization & Risk Lab")
+        st.markdown("### Portfolio Optimization & Risk Lab")
         if returns_df.empty or portfolio_metrics is None or len(returns_df) < 2:
             st.warning(
                 "Insufficient overlapping historical return data (minimum 2 trading days) "
@@ -813,8 +1373,12 @@ if "results_df" in st.session_state:
                     y=[pt["return"] * 100.0 for pt in frontier_pts],
                     mode="lines+markers",
                     name="Efficient Frontier",
-                    marker={"size": 6, "color": [pt["sharpe"] for pt in frontier_pts], "colorscale": "Viridis"},
-                    line={"color": "rgba(255, 255, 255, 0.35)", "width": 2},
+                    marker={
+                        "size": 6,
+                        "color": [pt["sharpe"] for pt in frontier_pts],
+                        "colorscale": [[0.0, "#3B82F6"], [0.5, "#8B5CF6"], [1.0, "#10B981"]],
+                    },
+                    line={"color": "rgba(156, 163, 175, 0.45)", "width": 2},
                     text=[f"Sharpe: {pt['sharpe']:.2f}" for pt in frontier_pts],
                     hovertemplate=(
                         "Vol: %{x:.2f}%<br>Return: %{y:.2f}%<br>%{text}<extra>Frontier</extra>"
@@ -827,7 +1391,7 @@ if "results_df" in st.session_state:
                     y=[curr_ret * 100.0],
                     mode="markers",
                     name="Current Portfolio",
-                    marker={"size": 14, "color": "#00d4ff", "symbol": "diamond"},
+                    marker={"size": 14, "color": "#3B82F6", "symbol": "diamond"},
                     hovertemplate=(
                         f"Vol: {curr_vol * 100:.2f}%<br>Return: {curr_ret * 100:.2f}%"
                         f"<br>Sharpe: {curr_sharpe:.2f}<extra>Current</extra>"
@@ -840,7 +1404,7 @@ if "results_df" in st.session_state:
                     y=[max_sharpe_info["return"] * 100.0],
                     mode="markers",
                     name="Max Sharpe",
-                    marker={"size": 16, "color": "#00ff88", "symbol": "star"},
+                    marker={"size": 16, "color": "#10B981", "symbol": "star"},
                     hovertemplate=(
                         f"Vol: {max_sharpe_info['volatility'] * 100:.2f}%<br>"
                         f"Return: {max_sharpe_info['return'] * 100:.2f}%<br>"
@@ -854,7 +1418,7 @@ if "results_df" in st.session_state:
                     y=[min_vol_info["return"] * 100.0],
                     mode="markers",
                     name="Min Volatility",
-                    marker={"size": 14, "color": "#ffaa00", "symbol": "triangle-up"},
+                    marker={"size": 14, "color": "#F59E0B", "symbol": "triangle-up"},
                     hovertemplate=(
                         f"Vol: {min_vol_info['volatility'] * 100:.2f}%<br>"
                         f"Return: {min_vol_info['return'] * 100:.2f}%<br>"
@@ -862,14 +1426,17 @@ if "results_df" in st.session_state:
                     ),
                 )
             )
-            fig_ef.update_layout(
+            style_plotly_chart(
+                fig_ef,
                 title="Markowitz Efficient Frontier (Long-Only)",
-                template="plotly_dark",
+                show_ranges=False,
+            )
+            fig_ef.update_layout(
                 height=420,
-                margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                margin={"t": 54, "b": 12, "l": 12, "r": 12},
                 xaxis_title="Annualized Volatility (%)",
                 yaxis_title="Expected Annualized Return (%)",
-                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
             )
             st.plotly_chart(fig_ef, use_container_width=True)
 
@@ -885,7 +1452,7 @@ if "results_df" in st.session_state:
             )
             monte_carlo_ms = (time.perf_counter() - t_mc_start) * 1000.0
 
-            st.markdown("#### 🎲 Monte Carlo GBM Simulation (1,000 Paths × 252 Trading Days)")
+            st.markdown("#### Monte Carlo GBM Simulation (1,000 Paths × 252 Trading Days)")
             mc1, mc2, mc3 = st.columns(3)
             mc1.metric("Median 1Y Return", f"{mc_res['median_terminal_return'] * 100:.2f}%")
             mc2.metric("95% Terminal VaR", f"{mc_res['var_95'] * 100:.2f}%")
@@ -903,7 +1470,7 @@ if "results_df" in st.session_state:
                     y=p95_pct,
                     mode="lines",
                     name="95th Percentile",
-                    line={"color": "#00ff88", "width": 1.5, "dash": "dash"},
+                    line={"color": "#10B981", "width": 1.5, "dash": "dash"},
                 )
             )
             fig_mc.add_trace(
@@ -913,8 +1480,8 @@ if "results_df" in st.session_state:
                     mode="lines",
                     name="5th Percentile",
                     fill="tonexty",
-                    fillcolor="rgba(0, 212, 255, 0.16)",
-                    line={"color": "#ff4b4b", "width": 1.5, "dash": "dash"},
+                    fillcolor="rgba(59, 130, 246, 0.14)",
+                    line={"color": "#EF4444", "width": 1.5, "dash": "dash"},
                 )
             )
             fig_mc.add_trace(
@@ -923,24 +1490,27 @@ if "results_df" in st.session_state:
                     y=p50_pct,
                     mode="lines",
                     name="50th Percentile (Median)",
-                    line={"color": "#00d4ff", "width": 2.5},
+                    line={"color": "#3B82F6", "width": 2.4},
                 )
             )
-            fig_mc.update_layout(
+            style_plotly_chart(
+                fig_mc,
                 title="Simulated 1-Year Cumulative Return Fan Chart (%)",
-                template="plotly_dark",
+                show_ranges=False,
+            )
+            fig_mc.update_layout(
                 height=380,
-                margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                margin={"t": 54, "b": 12, "l": 12, "r": 12},
                 xaxis_title="Trading Days",
                 yaxis_title="Cumulative Return (%)",
-                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
             )
             st.plotly_chart(fig_mc, use_container_width=True)
 
             # 3. PCA Variance Decomposition & Historical Stress Tests
             col_pca, col_stress = st.columns(2)
             with col_pca:
-                st.markdown("#### 🧬 PCA Variance Decomposition")
+                st.markdown("#### PCA Variance Decomposition")
                 pca_res = compute_pca_decomposition(returns_df)
                 pca_df = pd.DataFrame(
                     {
@@ -952,15 +1522,18 @@ if "results_df" in st.session_state:
                     pca_df,
                     x="Component",
                     y="Explained Variance (%)",
-                    title="Principal Component Variance Share",
                     text_auto=".1f",
                     color="Explained Variance (%)",
-                    color_continuous_scale="Teal",
+                    color_continuous_scale=[[0.0, "#1E3A8A"], [0.5, "#3B82F6"], [1.0, "#10B981"]],
+                )
+                style_plotly_chart(
+                    fig_pca,
+                    title="Principal Component Variance Share",
+                    show_ranges=False,
                 )
                 fig_pca.update_layout(
-                    template="plotly_dark",
                     height=340,
-                    margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                    margin={"t": 50, "b": 12, "l": 12, "r": 12},
                     coloraxis_showscale=False,
                 )
                 st.plotly_chart(fig_pca, use_container_width=True)
@@ -971,7 +1544,7 @@ if "results_df" in st.session_state:
                 st.caption(f"**PC1 Loadings:** {pc1_str}")
 
             with col_stress:
-                st.markdown("#### ⚡ Historical Stress-Test Comparison")
+                st.markdown("#### Historical Stress-Test Comparison")
                 stress_prices_dict = {}
                 for ticker in returns_df.columns:
                     long_hist = get_stock_history(ticker, period="10y")
@@ -1025,7 +1598,7 @@ if "results_df" in st.session_state:
                     )
 
             # 4. Collapsible Compute Telemetry Expander
-            with st.expander("⏱️ Compute Telemetry", expanded=False):
+            with st.expander("Compute Telemetry", expanded=False):
                 tel1, tel2, tel3 = st.columns(3)
                 tel1.metric("Markowitz Optimization", f"{markowitz_ms:.2f} ms")
                 tel2.metric("Monte Carlo (1,000 paths)", f"{monte_carlo_ms:.2f} ms")
@@ -1042,7 +1615,7 @@ if "results_df" in st.session_state:
                     tel3.metric("Ledoit-Wolf OOS Vol Diff", "N/A (<10d)")
 
     with tab_regime:
-        st.markdown("### 🧠 Market Regime Lab (Causal 3-State Gaussian HMM)")
+        st.markdown("### Market Regime Lab (Causal 3-State Gaussian HMM)")
         st.caption(
             "Expanding walk-forward 3-state Gaussian HMM over daily log returns and rolling realized "
             "volatility using causal forward-algorithm filtering (zero look-ahead bias)."
@@ -1090,13 +1663,15 @@ if "results_df" in st.session_state:
                 val_m = hmm_res["validation_metrics"]
                 reg_df = hmm_res["regimes"]
                 reg_label = curr_reg["regime_label"]
-                badge_color = REGIME_COLORS.get(reg_label, "#00d4ff")
+                reg_color, reg_rgb = UI_REGIME_COLORS.get(
+                    reg_label,
+                    (REGIME_COLORS.get(reg_label, "#3B82F6"), "59, 130, 246"),
+                )
+                reg_pill = _status_pill_html(reg_label, reg_color, reg_rgb, pulsing=True)
 
                 st.markdown(
                     f"**Current Regime ({pd.Timestamp(curr_reg['date']).strftime('%Y-%m-%d')}):** "
-                    f"<span style='background:{badge_color}22; color:{badge_color}; "
-                    f"border:1px solid {badge_color}; padding:3px 12px; border-radius:6px; "
-                    f"font-weight:700;'>{reg_label}</span>",
+                    f"&nbsp; {reg_pill}",
                     unsafe_allow_html=True,
                 )
 
@@ -1122,7 +1697,7 @@ if "results_df" in st.session_state:
                         y=reg_df["close"],
                         mode="lines",
                         name=f"{hmm_ticker} Close",
-                        line={"color": "#ffffff", "width": 2.0},
+                        line={"color": "#E5E7EB", "width": 2.0},
                     )
                 )
 
@@ -1135,18 +1710,23 @@ if "results_df" in st.session_state:
                             seg_label = str(labels_arr[seg_start])
                             x0 = dates_idx[seg_start]
                             x1 = dates_idx[min(idx, len(dates_idx) - 1)]
+                            band_color = UI_REGIME_COLORS.get(
+                                seg_label,
+                                (REGIME_COLORS.get(seg_label, "#3B82F6"), ""),
+                            )[0]
                             fig_reg.add_vrect(
                                 x0=x0,
                                 x1=x1,
-                                fillcolor=REGIME_COLORS.get(seg_label, "#00d4ff"),
-                                opacity=0.18,
+                                fillcolor=band_color,
+                                opacity=0.14,
                                 layer="below",
                                 line_width=0,
                             )
                             seg_start = idx
 
                 # Legend swatches for regime bands
-                for r_name, r_color in REGIME_COLORS.items():
+                for r_name in REGIME_COLORS:
+                    r_color = UI_REGIME_COLORS.get(r_name, (REGIME_COLORS[r_name], ""))[0]
                     fig_reg.add_trace(
                         go.Scatter(
                             x=[None],
@@ -1157,20 +1737,23 @@ if "results_df" in st.session_state:
                         )
                     )
 
-                fig_reg.update_layout(
+                style_plotly_chart(
+                    fig_reg,
                     title=f"{hmm_ticker} Price & Causal HMM Market Regimes ({hmm_horizon})",
-                    template="plotly_dark",
-                    height=420,
-                    margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                    show_ranges=True,
+                )
+                fig_reg.update_layout(
+                    height=440,
+                    margin={"t": 72, "b": 12, "l": 12, "r": 12},
                     yaxis_title="Close Price ($)",
                     yaxis_tickprefix="$",
-                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                 )
                 st.plotly_chart(fig_reg, use_container_width=True)
 
                 col_rstats, col_tmat = st.columns(2)
                 with col_rstats:
-                    st.markdown("#### 📊 Regime Summary Table")
+                    st.markdown("#### Regime Summary Table")
                     stats_disp = hmm_res["regime_stats"][
                         ["regime_label", "mean_return", "annualized_vol", "occupancy_pct", "days"]
                     ].copy()
@@ -1193,7 +1776,7 @@ if "results_df" in st.session_state:
                     )
                     st.dataframe(styled_rstats, use_container_width=True, hide_index=True)
 
-                    with st.expander("📐 Walk-Forward Validation Summary", expanded=True):
+                    with st.expander("Walk-Forward Validation Summary", expanded=True):
                         st.markdown(
                             f"- **Initial Training Window:** {val_m['train_observations']} days "
                             f"(expanding refits: {val_m['n_refits']})\n"
@@ -1206,26 +1789,29 @@ if "results_df" in st.session_state:
                         )
 
                 with col_tmat:
-                    st.markdown("#### 🔁 3×3 Transition Probability Heatmap")
+                    st.markdown("#### 3×3 Transition Probability Heatmap")
                     tmat_df = hmm_res["transition_matrix"]
                     fig_tmat = px.imshow(
                         tmat_df,
                         text_auto=".2f",
-                        color_continuous_scale="Teal",
+                        color_continuous_scale=[[0.0, "#0B0E14"], [0.5, "#1D4ED8"], [1.0, "#10B981"]],
                         zmin=0.0,
                         zmax=1.0,
                         labels={"x": "Next Regime", "y": "Current Regime", "color": "Prob"},
+                    )
+                    style_plotly_chart(
+                        fig_tmat,
                         title="HMM State Transition Matrix",
+                        show_ranges=False,
                     )
                     fig_tmat.update_layout(
-                        template="plotly_dark",
-                        height=340,
-                        margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                        height=350,
+                        margin={"t": 50, "b": 12, "l": 12, "r": 12},
                     )
                     st.plotly_chart(fig_tmat, use_container_width=True)
 
                 st.markdown("---")
-                st.markdown("#### 📈 Volatility Forecast (HMM → MLP vs. RiskMetrics EWMA)")
+                st.markdown("#### Volatility Forecast (HMM → MLP vs. RiskMetrics EWMA)")
                 st.caption(
                     "Chronological 75/25 out-of-sample forecast of forward 5-day annualized realized "
                     "volatility using RiskMetrics EWMA (λ=0.94), MLP-Only, and combined HMM → MLP "
@@ -1266,7 +1852,7 @@ if "results_df" in st.session_state:
                             y=oos_preds["realized_vol"] * 100.0,
                             mode="lines",
                             name="OOS Realized Vol (5d fwd)",
-                            line={"color": "#ffffff", "width": 1.8},
+                            line={"color": "#E5E7EB", "width": 1.8},
                         )
                     )
                     fig_vol.add_trace(
@@ -1275,7 +1861,7 @@ if "results_df" in st.session_state:
                             y=oos_preds["ewma_pred"] * 100.0,
                             mode="lines",
                             name="EWMA (λ=0.94)",
-                            line={"color": "#ffaa00", "width": 1.8, "dash": "dot"},
+                            line={"color": "#F59E0B", "width": 1.8, "dash": "dot"},
                         )
                     )
                     fig_vol.add_trace(
@@ -1284,17 +1870,20 @@ if "results_df" in st.session_state:
                             y=oos_preds["hmm_mlp_pred"] * 100.0,
                             mode="lines",
                             name="HMM → MLP",
-                            line={"color": "#00d4ff", "width": 2.2},
+                            line={"color": "#3B82F6", "width": 2.2},
                         )
                     )
-                    fig_vol.update_layout(
+                    style_plotly_chart(
+                        fig_vol,
                         title=f"{hmm_ticker} Out-of-Sample Annualized Volatility Forecast ({hmm_horizon})",
-                        template="plotly_dark",
-                        height=380,
-                        margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                        show_ranges=True,
+                    )
+                    fig_vol.update_layout(
+                        height=400,
+                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
                         yaxis_title="Annualized Volatility (%)",
                         yaxis_ticksuffix="%",
-                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                     )
                     st.plotly_chart(fig_vol, use_container_width=True)
 
@@ -1317,7 +1906,7 @@ if "results_df" in st.session_state:
                     )
 
     with tab_backtest:
-        st.markdown("### ⏪ Strategy Backtesting Engine")
+        st.markdown("### Strategy Backtesting Engine")
         st.caption(
             "Vectorized long-only backtest with strict 1-day anti-lookahead shift "
             "(today's signal executes on tomorrow's return) and turnover transaction costs."
@@ -1483,7 +2072,7 @@ if "results_df" in st.session_state:
                             if bt_res["regime_filter_active"]
                             else f"{bt_strategy} ($)"
                         ),
-                        line={"color": "#00d4ff", "width": 2.2},
+                        line={"color": "#3B82F6", "width": 2.2},
                     ))
                     if bt_res["regime_filter_active"]:
                         unfilt_eq = bt_res["unfiltered_equity"]
@@ -1492,28 +2081,31 @@ if "results_df" in st.session_state:
                             y=unfilt_eq.values,
                             mode="lines",
                             name=f"{bt_strategy} (Unfiltered $)",
-                            line={"color": "#8b949e", "width": 1.8, "dash": "dash"},
+                            line={"color": "#8B5CF6", "width": 1.8, "dash": "dash"},
                         ))
                     fig_bt.add_trace(go.Scatter(
                         x=bh_eq.index,
                         y=bh_eq.values,
                         mode="lines",
                         name="Buy & Hold ($)",
-                        line={"color": "#ffaa00", "width": 2, "dash": "dot"},
+                        line={"color": "#F59E0B", "width": 1.8, "dash": "dot"},
                     ))
-                    fig_bt.update_layout(
+                    style_plotly_chart(
+                        fig_bt,
                         title=f"Equity Curve ($10,000 Initial Capital) — {bt_ticker}",
-                        template="plotly_dark",
-                        height=400,
-                        margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                        show_ranges=True,
+                    )
+                    fig_bt.update_layout(
+                        height=420,
+                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
                         yaxis_title="Portfolio Value ($)",
                         yaxis_tickprefix="$",
-                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                     )
                     st.plotly_chart(fig_bt, use_container_width=True)
 
                     trade_log = bt_res["trade_log"]
-                    with st.expander(f"📋 Trade Log ({len(trade_log)} trades)", expanded=False):
+                    with st.expander(f"Trade Log ({len(trade_log)} trades)", expanded=False):
                         if trade_log.empty:
                             st.info("No trades executed during this period with the current parameters.")
                         else:
@@ -1556,7 +2148,7 @@ if "results_df" in st.session_state:
             dl1, dl2 = st.columns(2)
             with dl1:
                 st.download_button(
-                    label="📄 Download Quant Tear-Sheet (HTML)",
+                    label="Download Quant Tear-Sheet (HTML)",
                     data=tearsheet_html,
                     file_name="quantinsight_tearsheet.html",
                     mime="text/html",
@@ -1564,7 +2156,7 @@ if "results_df" in st.session_state:
                 )
             with dl2:
                 st.download_button(
-                    label="📝 Download Tear-Sheet (Markdown)",
+                    label="Download Tear-Sheet (Markdown)",
                     data=tearsheet_md,
                     file_name="quantinsight_tearsheet.md",
                     mime="text/markdown",
@@ -1572,15 +2164,31 @@ if "results_df" in st.session_state:
                 )
 
 else:
-    
-    st.divider()
-    st.markdown("""
-        ### Welcome to the Quant Terminal
-        Enter tickers in the sidebar and click **Execute** to begin analysis.
-
-        The system will trigger:
-        - 📡 Live Price Scraping (cached 5 min)
-        - 📈 Technical Indicators — RSI-14 (Wilder EMA), MA20, MA50
-        - 🧠 AI Risk Assessment via Gemini
-        - 📰 News Sentiment (filtered to relevant headlines)
-    """)
+    st.html(
+        "<div class='welcome-panel'>"
+        "<div class='section-kicker'>Terminal Ready</div>"
+        "<h3 style='margin:0 0 6px 0;color:#F9FAFB;font-weight:600;'>Quantitative Portfolio &amp; Risk Workspace</h3>"
+        "<p style='margin:0;color:#9CA3AF;font-size:14px;'>"
+        "Select a quick-load preset or enter custom tickers in the sidebar, then click "
+        "<strong style='color:#E5E7EB;'>EXECUTE ANALYSIS</strong> to initialize the multi-module pipeline."
+        "</p>"
+        "<div class='welcome-grid'>"
+        "<div class='welcome-card'>"
+        "<div class='welcome-card-title'>Market &amp; Technicals</div>"
+        "<div class='welcome-card-desc'>Cached 5-min price feeds, Wilder EMA RSI-14, MA20/MA50 overlays, and interactive candlestick charts.</div>"
+        "</div>"
+        "<div class='welcome-card'>"
+        "<div class='welcome-card-title'>Portfolio Risk &amp; Optimization</div>"
+        "<div class='welcome-card-desc'>Markowitz efficient frontier, Ledoit-Wolf shrinkage, 1,000-path Monte Carlo GBM, PCA, and crisis stress tests.</div>"
+        "</div>"
+        "<div class='welcome-card'>"
+        "<div class='welcome-card-title'>HMM Regimes &amp; Vol Forecast</div>"
+        "<div class='welcome-card-desc'>Walk-forward causal 3-state Gaussian HMM regime filtering and HMM-to-MLP volatility forecasting vs. EWMA.</div>"
+        "</div>"
+        "<div class='welcome-card'>"
+        "<div class='welcome-card-title'>Grounded AI &amp; Backtester</div>"
+        "<div class='welcome-card-desc'>Gemini portfolio synthesis with ticker news grounding plus 1-day anti-lookahead strategy backtesting.</div>"
+        "</div>"
+        "</div>"
+        "</div>"
+    )
