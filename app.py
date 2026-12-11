@@ -18,18 +18,29 @@ import streamlit as st
 from agent import run_portfolio_analysis, run_quant_agent
 from backtest_engine import run_strategy_backtest
 from quant_engine import (
+    BENCHMARK_OPTIONS,
+    CALENDAR_DROP_WARNING_PCT,
     TRADING_DAYS_PER_YEAR,
     compare_covariance_oos_volatility,
     compute_correlation_matrix,
     compute_pca_decomposition,
     compute_portfolio_metrics,
     compute_returns,
+    get_default_risk_free_rate,
     normalize_weights,
     optimize_portfolio,
     run_monte_carlo_gbm,
     run_stress_tests,
+    validate_and_align_prices,
 )
-from tools import get_news, get_news_items, get_stock_history, get_stock_metrics
+from report_generator import generate_tearsheet_html, generate_tearsheet_markdown
+from tools import (
+    get_benchmark_history,
+    get_news,
+    get_news_items,
+    get_stock_history,
+    get_stock_metrics,
+)
 
 st.set_page_config(
     page_title="QuantInsight | Pro Terminal",
@@ -104,6 +115,20 @@ def _apply_max_sharpe_weights(weights_map: dict[str, float]) -> None:
         st.session_state[f"weight_{ticker}"] = round(float(weight) * 100.0, 2)
 
 
+def _on_benchmark_change() -> None:
+    sel = st.session_state.get("selected_benchmark", "SPY")
+    st.session_state["risk_free_rate_pct"] = round(
+        get_default_risk_free_rate(sel) * 100.0, 2
+    )
+
+
+st.session_state.setdefault("selected_benchmark", "SPY")
+st.session_state.setdefault(
+    "risk_free_rate_pct",
+    round(get_default_risk_free_rate(st.session_state["selected_benchmark"]) * 100.0, 2),
+)
+
+
 with st.sidebar:
     st.markdown("## 📈 QuantInsight")
     st.markdown("<h2 style='color:#00d4ff;'>Terminal Config</h2>", unsafe_allow_html=True)
@@ -111,13 +136,31 @@ with st.sidebar:
     tickers_input = st.text_input(
         "Asset Tickers",
         value="AAPL, TSLA, NVDA",
-        help="Comma-separated tickers (e.g. BTC-USD, MSFT, SPY)",
+        help="Comma-separated tickers (e.g. AAPL, NVDA, RELIANCE.NS, BTC-USD)",
     )
     timeframe = st.select_slider(
         "Chart Horizon",
         options=["1mo", "3mo", "6mo", "1y"],
         value="3mo",
     )
+    selected_benchmark = st.selectbox(
+        "Benchmark",
+        options=list(BENCHMARK_OPTIONS.keys()),
+        format_func=lambda b: str(BENCHMARK_OPTIONS[b]["label"]),
+        key="selected_benchmark",
+        on_change=_on_benchmark_change,
+        help="Benchmark index for Beta and cumulative return comparison.",
+    )
+    risk_free_rate_pct = st.number_input(
+        "Risk-Free Rate (%)",
+        min_value=0.0,
+        max_value=25.0,
+        step=0.25,
+        format="%.2f",
+        key="risk_free_rate_pct",
+        help="Annual risk-free rate for Sharpe, Sortino, and Markowitz optimization (4.00% US, 6.50% ^NSEI default).",
+    )
+    risk_free_rate = float(risk_free_rate_pct) / 100.0
 
     sidebar_tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
     raw_weights: dict[str, float] = {}
@@ -272,16 +315,45 @@ if "results_df" in st.session_state:
     returns_df = pd.DataFrame()
     portfolio_metrics = None
     corr_df = pd.DataFrame()
+    data_quality: dict | None = None
+    active_weights: dict[str, float] = {}
+    opt_res: dict | None = None
+    mc_res: dict | None = None
+    stress_results: list[dict] = []
+
     if prices_dict:
-        prices_df = pd.DataFrame(prices_dict)
-        returns_df = compute_returns(prices_df)
+        aligned_prices_df, data_quality = validate_and_align_prices(prices_dict, method="inner")
+        if not aligned_prices_df.empty:
+            returns_df = compute_returns(aligned_prices_df)
         if not returns_df.empty:
-            spy_hist = get_stock_history("SPY", period=cached_tf)
-            spy_returns = None
-            if not spy_hist.empty and "Close" in spy_hist.columns:
-                spy_ret_df = compute_returns(spy_hist[["Close"]])
-                if not spy_ret_df.empty:
-                    spy_returns = spy_ret_df["Close"]
+            bench_hist = get_benchmark_history(selected_benchmark, period=cached_tf)
+            bench_returns = None
+            if not bench_hist.empty and "Close" in bench_hist.columns:
+                bench_aligned_df, _ = validate_and_align_prices(
+                    {selected_benchmark: bench_hist["Close"]},
+                    method="inner",
+                )
+                if not bench_aligned_df.empty:
+                    bench_ret_df = compute_returns(bench_aligned_df)
+                    if not bench_ret_df.empty:
+                        bench_returns = bench_ret_df[selected_benchmark]
+
+            if bench_returns is None:
+                data_quality["warnings"].append(
+                    f"Benchmark data unavailable for {selected_benchmark}; Beta will be N/A."
+                )
+            else:
+                common_idx = returns_df.index.intersection(bench_returns.index)
+                union_len = len(returns_df.index.union(bench_returns.index))
+                dropped_bench = union_len - len(common_idx)
+                if union_len > 0:
+                    bench_drop_pct = (dropped_bench / union_len) * 100.0
+                    if bench_drop_pct > CALENDAR_DROP_WARNING_PCT:
+                        data_quality["warnings"].append(
+                            f"Benchmark ({selected_benchmark}) calendar mismatch: {dropped_bench} of "
+                            f"{union_len} return dates ({bench_drop_pct:.1f}% > "
+                            f"{CALENDAR_DROP_WARNING_PCT:.1f}%) do not overlap with portfolio days."
+                        )
 
             active_weights = {t: raw_weights.get(t, 1.0) for t in returns_df.columns}
             if sum(active_weights.values()) <= 0:
@@ -290,9 +362,22 @@ if "results_df" in st.session_state:
             portfolio_metrics = compute_portfolio_metrics(
                 returns_df,
                 active_weights,
-                benchmark_returns=spy_returns,
+                benchmark_returns=bench_returns,
+                risk_free_rate=risk_free_rate,
             )
             corr_df = compute_correlation_matrix(returns_df)
+
+    if data_quality:
+        for dq_warn in data_quality.get("warnings", []):
+            st.warning(f"⚠️ **Data Integrity Guardrail:** {dq_warn}")
+        if not data_quality.get("warnings") and data_quality.get("dropped_dates_count", 0) > 0:
+            st.info(
+                f"ℹ️ Calendar alignment ({data_quality['method']}): "
+                f"{data_quality['aligned_rows']} aligned trading days "
+                f"({data_quality['dropped_dates_count']} non-overlapping dates dropped)."
+            )
+
+    export_slot = st.container()
 
     tab_market, tab_tech, tab_ai, tab_risk, tab_opt, tab_backtest = st.tabs(
         [
@@ -392,6 +477,8 @@ if "results_df" in st.session_state:
             cache_sig = (
                 tuple(df["Ticker"].tolist()),
                 cached_tf,
+                selected_benchmark,
+                round(risk_free_rate, 6),
                 tuple((k, round(v, 4)) for k, v in sorted(portfolio_metrics["effective_weights"].items())),
             )
             if (
@@ -536,6 +623,8 @@ if "results_df" in st.session_state:
                 )
                 st.caption(
                     f"Effective Weights: {eff_str} | "
+                    f"Benchmark: {selected_benchmark} | "
+                    f"Rf: {risk_free_rate * 100:.2f}% | "
                     f"Ann. Return: {metrics['annualized_return'] * 100:.2f}% | "
                     f"Ann. Vol: {metrics['annualized_vol'] * 100:.2f}% | "
                     f"Trading Days: {metrics['trading_days']}"
@@ -546,7 +635,7 @@ if "results_df" in st.session_state:
                 k2.metric("Sortino Ratio", f"{metrics['sortino_ratio']:.2f}")
                 k3.metric("Max Drawdown", f"{metrics['max_drawdown'] * 100:.2f}%")
                 k4.metric(
-                    "Beta (vs SPY)",
+                    f"Beta (vs {selected_benchmark})",
                     f"{metrics['beta']:.2f}" if metrics["beta"] is not None else "N/A",
                 )
                 k5.metric("95% Historical VaR", f"{metrics['var_95'] * 100:.2f}%")
@@ -568,11 +657,11 @@ if "results_df" in st.session_state:
                             x=bench_cum.index,
                             y=bench_cum.values,
                             mode="lines",
-                            name="SPY",
+                            name=selected_benchmark,
                             line={"color": "#ffaa00", "width": 2, "dash": "dot"},
                         ))
                     fig_cum.update_layout(
-                        title="Cumulative Return: Portfolio vs SPY (%)",
+                        title=f"Cumulative Return: Portfolio vs {selected_benchmark} (%)",
                         template="plotly_dark",
                         height=360,
                         margin={"t": 40, "b": 10, "l": 10, "r": 10},
@@ -641,6 +730,7 @@ if "results_df" in st.session_state:
             t_opt_start = time.perf_counter()
             opt_res = optimize_portfolio(
                 returns_df,
+                risk_free_rate=risk_free_rate,
                 use_ledoit_wolf=use_ledoit_wolf,
                 n_frontier_points=30,
             )
@@ -859,9 +949,16 @@ if "results_df" in st.session_state:
                     if not long_hist.empty and "Close" in long_hist.columns:
                         stress_prices_dict[ticker] = long_hist["Close"]
 
-                stress_results: list[dict] = []
                 if len(stress_prices_dict) == len(returns_df.columns):
-                    stress_returns_df = compute_returns(pd.DataFrame(stress_prices_dict))
+                    stress_aligned_df, _ = validate_and_align_prices(
+                        stress_prices_dict,
+                        method="inner",
+                    )
+                    stress_returns_df = (
+                        compute_returns(stress_aligned_df)
+                        if not stress_aligned_df.empty
+                        else pd.DataFrame()
+                    )
                     if not stress_returns_df.empty and len(stress_returns_df) >= 2:
                         stress_results = run_stress_tests(
                             stress_returns_df,
@@ -904,7 +1001,10 @@ if "results_df" in st.session_state:
                 tel1.metric("Markowitz Optimization", f"{markowitz_ms:.2f} ms")
                 tel2.metric("Monte Carlo (1,000 paths)", f"{monte_carlo_ms:.2f} ms")
                 if len(returns_df) >= 10:
-                    oos_cmp = compare_covariance_oos_volatility(returns_df)
+                    oos_cmp = compare_covariance_oos_volatility(
+                        returns_df,
+                        risk_free_rate=risk_free_rate,
+                    )
                     tel3.metric(
                         "Ledoit-Wolf OOS Vol Diff",
                         f"{oos_cmp['oos_vol_diff'] * 100:+.2f}%",
@@ -1054,6 +1154,50 @@ if "results_df" in st.session_state:
                                 "Return %": "{:+.2f}%",
                             })
                             st.dataframe(styled_log, use_container_width=True, hide_index=True)
+
+    if portfolio_metrics is not None:
+        tearsheet_html = generate_tearsheet_html(
+            portfolio_metrics=portfolio_metrics,
+            tickers=list(returns_df.columns),
+            weights=portfolio_metrics["effective_weights"],
+            benchmark=selected_benchmark,
+            risk_free_rate=risk_free_rate,
+            date_range=data_quality.get("date_range") if data_quality else None,
+            data_quality=data_quality,
+            optimization_results=opt_res,
+            stress_results=stress_results,
+            mc_results=mc_res,
+        )
+        tearsheet_md = generate_tearsheet_markdown(
+            portfolio_metrics=portfolio_metrics,
+            tickers=list(returns_df.columns),
+            weights=portfolio_metrics["effective_weights"],
+            benchmark=selected_benchmark,
+            risk_free_rate=risk_free_rate,
+            date_range=data_quality.get("date_range") if data_quality else None,
+            data_quality=data_quality,
+            optimization_results=opt_res,
+            stress_results=stress_results,
+            mc_results=mc_res,
+        )
+        with export_slot:
+            dl1, dl2 = st.columns(2)
+            with dl1:
+                st.download_button(
+                    label="📄 Download Quant Tear-Sheet (HTML)",
+                    data=tearsheet_html,
+                    file_name="quantinsight_tearsheet.html",
+                    mime="text/html",
+                    use_container_width=True,
+                )
+            with dl2:
+                st.download_button(
+                    label="📝 Download Tear-Sheet (Markdown)",
+                    data=tearsheet_md,
+                    file_name="quantinsight_tearsheet.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
 
 else:
     

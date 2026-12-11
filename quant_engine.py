@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
@@ -10,10 +11,26 @@ from sklearn.decomposition import PCA
 
 TRADING_DAYS_PER_YEAR = 252
 MIN_HISTORY_DAYS = 60
+STALE_DATA_THRESHOLD_DAYS = 4
+CALENDAR_DROP_WARNING_PCT = 5.0
+BENCHMARK_OPTIONS: dict[str, dict[str, object]] = {
+    "SPY": {"label": "SPY (S&P 500)", "market": "US", "default_rf": 0.04},
+    "QQQ": {"label": "QQQ (NASDAQ 100)", "market": "US", "default_rf": 0.04},
+    "^NSEI": {"label": "^NSEI (NIFTY 50)", "market": "IN", "default_rf": 0.065},
+}
 STRESS_SCENARIOS: dict[str, tuple[str, str]] = {
     "2020 COVID Crash": ("2020-02-19", "2020-03-23"),
     "2022 Rate-Hike Drawdown": ("2022-01-03", "2022-10-12"),
 }
+
+
+def get_default_risk_free_rate(benchmark: str) -> float:
+    """Return the default annual risk-free rate for a selectable benchmark."""
+    key = benchmark.strip().upper()
+    entry = BENCHMARK_OPTIONS.get(key)
+    if entry is not None:
+        return float(entry["default_rf"])
+    return 0.065 if key == "^NSEI" else 0.04
 
 
 def _extract_close_prices(prices_df: pd.DataFrame) -> pd.DataFrame:
@@ -40,11 +57,226 @@ def _extract_close_prices(prices_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _normalize_date_index(obj: pd.Series | pd.DataFrame) -> pd.Series | pd.DataFrame:
-   
+
     out = obj.copy()
     if isinstance(out.index, pd.DatetimeIndex) and out.index.tz is not None:
         out.index = out.index.tz_localize(None)
     return out
+
+
+def _normalize_calendar_index(obj: pd.Series | pd.DataFrame) -> pd.Series | pd.DataFrame:
+    """Strip exchange timezones and normalize timestamps to midnight calendar dates."""
+    out = obj.copy()
+    if isinstance(out.index, pd.DatetimeIndex):
+        idx = out.index
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        out.index = idx.normalize()
+    elif len(out.index) > 0:
+        parsed = pd.to_datetime(out.index, errors="coerce")
+        if isinstance(parsed, pd.DatetimeIndex):
+            if parsed.tz is not None:
+                parsed = parsed.tz_localize(None)
+            out.index = parsed.normalize()
+    out = out.loc[pd.notna(out.index)]
+    if out.index.has_duplicates:
+        out = out[~out.index.duplicated(keep="last")]
+    return out.sort_index()
+
+
+def _coerce_close_series(ticker: str, data: pd.Series | pd.DataFrame) -> pd.Series:
+    """Extract a numeric Close price series from a Series or OHLCV DataFrame."""
+    if isinstance(data, pd.DataFrame):
+        if data.empty:
+            return pd.Series(dtype=float, name=ticker)
+        if "Close" in data.columns:
+            series = data["Close"]
+        elif data.shape[1] == 1:
+            series = data.iloc[:, 0]
+        else:
+            raise ValueError(f"DataFrame for '{ticker}' must contain a 'Close' column.")
+    elif isinstance(data, pd.Series):
+        series = data
+    else:
+        raise TypeError(f"Unsupported price container for '{ticker}': {type(data).__name__}")
+
+    normalized = _normalize_calendar_index(series)
+    numeric = pd.to_numeric(normalized, errors="coerce")
+    numeric.name = str(ticker)
+    return numeric
+
+
+def validate_and_align_prices(
+    prices_input: Mapping[str, pd.Series | pd.DataFrame] | pd.DataFrame,
+    method: str = "inner",
+    reference_date: pd.Timestamp | datetime | date | str | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Align multi-market price series on calendar dates and return a data_quality report.
+
+    Args:
+        prices_input: Mapping of ticker -> Close Series/OHLCV DataFrame, or a wide price DataFrame.
+        method: Alignment strategy ('inner' for strict common-date join, 'ffill' for forward-fill).
+        reference_date: Reference calendar date for staleness checks (defaults to today).
+
+    Returns:
+        Tuple of (aligned_prices_df, data_quality_dict).
+    """
+    method_norm = method.strip().lower()
+    if method_norm not in ("inner", "ffill", "forward_fill"):
+        raise ValueError(f"Unsupported alignment method '{method}'. Use 'inner' or 'ffill'.")
+
+    if reference_date is not None:
+        ref_ts = pd.Timestamp(reference_date)
+    else:
+        ref_ts = pd.Timestamp.today()
+    if ref_ts.tzinfo is not None:
+        ref_ts = ref_ts.tz_localize(None)
+    ref_ts = ref_ts.normalize()
+
+    warnings: list[str] = []
+    missing_data_pct: dict[str, float] = {}
+    stale_tickers: dict[str, int] = {}
+
+    if isinstance(prices_input, pd.DataFrame):
+        if prices_input.empty:
+            return pd.DataFrame(), {
+                "aligned_rows": 0,
+                "total_union_rows": 0,
+                "dropped_dates_count": 0,
+                "dropped_pct": 0.0,
+                "missing_data_pct": {},
+                "date_range": None,
+                "method": method_norm,
+                "warnings": ["No price data available to align."],
+                "stale_tickers": {},
+            }
+        close_df = _extract_close_prices(prices_input)
+        series_map = {str(col): close_df[col] for col in close_df.columns}
+    elif isinstance(prices_input, Mapping):
+        series_map = {str(k): v for k, v in prices_input.items()}
+    else:
+        raise TypeError("prices_input must be a DataFrame or mapping of ticker to Series/DataFrame.")
+
+    if not series_map:
+        return pd.DataFrame(), {
+            "aligned_rows": 0,
+            "total_union_rows": 0,
+            "dropped_dates_count": 0,
+            "dropped_pct": 0.0,
+            "missing_data_pct": {},
+            "date_range": None,
+            "method": method_norm,
+            "warnings": ["No price data available to align."],
+            "stale_tickers": {},
+        }
+
+    valid_series: dict[str, pd.Series] = {}
+    for ticker, raw_obj in series_map.items():
+        if raw_obj is None:
+            missing_data_pct[ticker] = 100.0
+            warnings.append(f"No historical price data available for {ticker}.")
+            continue
+        coerced = _coerce_close_series(ticker, raw_obj)
+        if coerced.dropna().empty:
+            missing_data_pct[ticker] = 100.0
+            warnings.append(f"No historical price observations available for {ticker}.")
+            continue
+        valid_series[ticker] = coerced
+
+    if not valid_series:
+        return pd.DataFrame(), {
+            "aligned_rows": 0,
+            "total_union_rows": 0,
+            "dropped_dates_count": 0,
+            "dropped_pct": 0.0,
+            "missing_data_pct": missing_data_pct,
+            "date_range": None,
+            "method": method_norm,
+            "warnings": warnings or ["No valid price observations across selected tickers."],
+            "stale_tickers": {},
+        }
+
+    outer_df = pd.concat(valid_series.values(), axis=1, join="outer", sort=True).sort_index()
+    total_union_rows = len(outer_df)
+
+    for ticker in valid_series:
+        col_series = outer_df[ticker]
+        miss_cnt = int(col_series.isna().sum())
+        missing_data_pct[ticker] = (
+            round((miss_cnt / total_union_rows) * 100.0, 2) if total_union_rows > 0 else 0.0
+        )
+        non_null = col_series.dropna()
+        if not non_null.empty:
+            last_dt = pd.Timestamp(non_null.index.max()).normalize()
+            age_days = int((ref_ts - last_dt).days)
+            if age_days > STALE_DATA_THRESHOLD_DAYS:
+                stale_tickers[ticker] = age_days
+                warnings.append(
+                    f"Stale price data for {ticker}: latest observation is "
+                    f"{last_dt.strftime('%Y-%m-%d')} ({age_days} calendar days old, "
+                    f">{STALE_DATA_THRESHOLD_DAYS} days)."
+                )
+
+    if method_norm == "inner":
+        aligned_df = outer_df.dropna(how="any").sort_index()
+    else:
+        aligned_df = outer_df.ffill().dropna(how="any").sort_index()
+
+    aligned_rows = len(aligned_df)
+    dropped_dates_count = total_union_rows - aligned_rows
+    dropped_pct = (
+        round((dropped_dates_count / total_union_rows) * 100.0, 2)
+        if total_union_rows > 0
+        else 0.0
+    )
+
+    if method_norm == "inner" and dropped_pct > CALENDAR_DROP_WARNING_PCT:
+        warnings.append(
+            f"Misaligned trading calendars: dropped {dropped_dates_count} of "
+            f"{total_union_rows} dates ({dropped_pct:.2f}% > {CALENDAR_DROP_WARNING_PCT:.1f}%) "
+            "due to holiday/timezone or listing-date mismatches."
+        )
+    elif method_norm in ("ffill", "forward_fill"):
+        high_missing = [
+            f"{t} ({pct:.1f}%)"
+            for t, pct in missing_data_pct.items()
+            if pct > CALENDAR_DROP_WARNING_PCT
+        ]
+        if high_missing:
+            warnings.append(
+                "Forward-fill applied across misaligned trading calendars; "
+                f"raw missing dates >{CALENDAR_DROP_WARNING_PCT:.1f}%: {', '.join(high_missing)}."
+            )
+        elif dropped_pct > CALENDAR_DROP_WARNING_PCT:
+            warnings.append(
+                f"Dropped {dropped_dates_count} leading unaligned dates ({dropped_pct:.2f}%) "
+                "prior to common start date."
+            )
+
+    if aligned_rows == 0 and total_union_rows > 0:
+        warnings.append("No overlapping trading dates remain after calendar alignment.")
+
+    date_range = (
+        (
+            pd.Timestamp(aligned_df.index.min()).strftime("%Y-%m-%d"),
+            pd.Timestamp(aligned_df.index.max()).strftime("%Y-%m-%d"),
+        )
+        if not aligned_df.empty
+        else None
+    )
+
+    data_quality = {
+        "aligned_rows": aligned_rows,
+        "total_union_rows": total_union_rows,
+        "dropped_dates_count": dropped_dates_count,
+        "dropped_pct": dropped_pct,
+        "missing_data_pct": missing_data_pct,
+        "date_range": date_range,
+        "method": method_norm,
+        "warnings": warnings,
+        "stale_tickers": stale_tickers,
+    }
+    return aligned_df, data_quality
 
 
 def normalize_weights(
@@ -102,11 +334,13 @@ def compute_portfolio_metrics(
     weights: Iterable[float] | Mapping[str, float],
     benchmark_returns: pd.Series | pd.DataFrame | None = None,
     rf_rate: float = 0.04,
+    risk_free_rate: float | None = None,
 ) -> dict:
-    
+
     if returns_df.empty:
         raise ValueError("returns_df is empty.")
 
+    effective_rf = float(risk_free_rate if risk_free_rate is not None else rf_rate)
     clean_returns = _normalize_date_index(returns_df).dropna(how="any")
     if clean_returns.empty:
         raise ValueError("returns_df has no valid rows after dropping NaNs.")
@@ -149,17 +383,17 @@ def compute_portfolio_metrics(
 
    
     sharpe_ratio = (
-        float((annualized_return - rf_rate) / annualized_vol)
+        float((annualized_return - effective_rf) / annualized_vol)
         if annualized_vol > 0
         else 0.0
     )
 
    
-    daily_rf = rf_rate / TRADING_DAYS_PER_YEAR
+    daily_rf = effective_rf / TRADING_DAYS_PER_YEAR
     downside_diff = np.minimum(port_returns.to_numpy(dtype=float) - daily_rf, 0.0)
     downside_dev = float(np.sqrt(np.mean(downside_diff ** 2)) * np.sqrt(TRADING_DAYS_PER_YEAR))
     sortino_ratio = (
-        float((annualized_return - rf_rate) / downside_dev)
+        float((annualized_return - effective_rf) / downside_dev)
         if downside_dev > 0
         else 0.0
     )
@@ -172,7 +406,10 @@ def compute_portfolio_metrics(
     peak_date = cum_wealth.loc[:trough_date].idxmax()
 
     
-    var_95 = float(np.percentile(port_returns.to_numpy(dtype=float), 5))
+    port_vals_all = port_returns.to_numpy(dtype=float)
+    var_95 = float(np.percentile(port_vals_all, 5))
+    tail_losses = port_vals_all[port_vals_all <= var_95]
+    cvar_95 = float(np.mean(tail_losses)) if len(tail_losses) > 0 else var_95
 
    
     beta = None
@@ -215,6 +452,9 @@ def compute_portfolio_metrics(
         "benchmark_cumulative_returns": benchmark_cumulative_returns,
         "beta": beta,
         "var_95": var_95,
+        "cvar_95": cvar_95,
+        "rf_rate": effective_rf,
+        "risk_free_rate": effective_rf,
         "effective_weights": effective_weights,
         "trading_days": n_days,
         "short_history": short_history,
@@ -369,11 +609,13 @@ def optimize_portfolio(
     rf_rate: float = 0.04,
     use_ledoit_wolf: bool = False,
     n_frontier_points: int = 30,
+    risk_free_rate: float | None = None,
 ) -> dict:
     """Compute Max Sharpe, Min Volatility, and Efficient Frontier portfolios via SLSQP."""
     if n_frontier_points < 2:
         raise ValueError("n_frontier_points must be at least 2.")
 
+    effective_rf = float(risk_free_rate if risk_free_rate is not None else rf_rate)
     clean = _clean_returns_df(returns_df, min_rows=2)
     assets = [str(c) for c in clean.columns]
     n_assets = len(assets)
@@ -383,11 +625,11 @@ def optimize_portfolio(
     init_weights = np.full(n_assets, 1.0 / n_assets, dtype=float)
 
     min_vol_w = _solve_min_vol(cov_matrix, init_weights)
-    max_sharpe_w = _solve_max_sharpe(mean_returns, cov_matrix, rf_rate, min_vol_w)
+    max_sharpe_w = _solve_max_sharpe(mean_returns, cov_matrix, effective_rf, min_vol_w)
 
-    min_ret, min_vol, min_sharpe = _portfolio_stats(min_vol_w, mean_returns, cov_matrix, rf_rate)
+    min_ret, min_vol, min_sharpe = _portfolio_stats(min_vol_w, mean_returns, cov_matrix, effective_rf)
     max_ret_s, max_vol_s, max_sharpe_s = _portfolio_stats(
-        max_sharpe_w, mean_returns, cov_matrix, rf_rate
+        max_sharpe_w, mean_returns, cov_matrix, effective_rf
     )
 
     max_asset_idx = int(np.argmax(mean_returns))
@@ -431,7 +673,7 @@ def optimize_portfolio(
                 fw = _clean_slsqp_weights(res.x) if res.success else prev_w.copy()
 
             prev_w = fw
-            f_ret, f_vol, f_sharpe = _portfolio_stats(fw, mean_returns, cov_matrix, rf_rate)
+            f_ret, f_vol, f_sharpe = _portfolio_stats(fw, mean_returns, cov_matrix, effective_rf)
             frontier.append(
                 {
                     "return": f_ret,
@@ -444,7 +686,8 @@ def optimize_portfolio(
     return {
         "assets": assets,
         "use_ledoit_wolf": use_ledoit_wolf,
-        "rf_rate": rf_rate,
+        "rf_rate": effective_rf,
+        "risk_free_rate": effective_rf,
         "max_sharpe": {
             "weights": {a: float(w) for a, w in zip(assets, max_sharpe_w)},
             "return": max_ret_s,
@@ -466,11 +709,13 @@ def compare_covariance_oos_volatility(
     returns_df: pd.DataFrame,
     split_ratio: float = 0.7,
     rf_rate: float = 0.04,
+    risk_free_rate: float | None = None,
 ) -> dict:
     """Compare out-of-sample annualized volatility: sample cov vs. Ledoit-Wolf on a split."""
     if not 0.0 < split_ratio < 1.0:
         raise ValueError("split_ratio must be strictly between 0 and 1.")
 
+    effective_rf = float(risk_free_rate if risk_free_rate is not None else rf_rate)
     clean = _clean_returns_df(returns_df, min_rows=4)
     split_idx = int(len(clean) * split_ratio)
     if split_idx < 2 or (len(clean) - split_idx) < 2:
@@ -482,13 +727,13 @@ def compare_covariance_oos_volatility(
 
     sample_opt = optimize_portfolio(
         train_df,
-        rf_rate=rf_rate,
+        rf_rate=effective_rf,
         use_ledoit_wolf=False,
         n_frontier_points=2,
     )
     lw_opt = optimize_portfolio(
         train_df,
-        rf_rate=rf_rate,
+        rf_rate=effective_rf,
         use_ledoit_wolf=True,
         n_frontier_points=2,
     )

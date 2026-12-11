@@ -6,6 +6,24 @@ import streamlit as st
 import yfinance as yf
 from textblob import TextBlob
 
+from quant_engine import (
+    BENCHMARK_OPTIONS,
+    get_default_risk_free_rate,
+    validate_and_align_prices,
+)
+
+__all__ = [
+    "BENCHMARK_OPTIONS",
+    "get_benchmark_history",
+    "get_default_risk_free_rate",
+    "get_news",
+    "get_news_items",
+    "get_sentiment",
+    "get_stock_history",
+    "get_stock_metrics",
+    "validate_and_align_prices",
+]
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_stock_metrics(ticker: str) -> dict:
@@ -51,6 +69,15 @@ def get_stock_history(ticker: str, period: str = "3mo") -> pd.DataFrame:
         return stock.history(period=period)
     except Exception:  # noqa: BLE001 — resilient yfinance fetch boundary
         return pd.DataFrame()
+
+
+def get_benchmark_history(benchmark: str = "SPY", period: str = "3mo") -> pd.DataFrame:
+    """Fetch historical price DataFrame for a supported market benchmark."""
+    symbol = benchmark.strip().upper()
+    if symbol not in BENCHMARK_OPTIONS:
+        supported = ", ".join(BENCHMARK_OPTIONS.keys())
+        raise ValueError(f"Unsupported benchmark '{benchmark}'. Supported: {supported}.")
+    return get_stock_history(symbol, period=period)
 
 
 def get_sentiment(text: str) -> dict:
