@@ -5,10 +5,15 @@ import pytest
 
 from quant_engine import (
     TRADING_DAYS_PER_YEAR,
+    compare_covariance_oos_volatility,
     compute_correlation_matrix,
+    compute_pca_decomposition,
     compute_portfolio_metrics,
     compute_returns,
     normalize_weights,
+    optimize_portfolio,
+    run_monte_carlo_gbm,
+    run_stress_tests,
 )
 
 
@@ -162,3 +167,156 @@ def test_correlation_matrix():
     corr = compute_correlation_matrix(returns_df)
     assert pytest.approx(corr.loc["X", "Y"], rel=1e-6) == 1.0
     assert pytest.approx(corr.loc["X", "Z"], rel=1e-6) == -1.0
+
+
+def _make_synthetic_multi_asset_returns(n_days: int = 300, seed: int = 123) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2024-01-02", periods=n_days, freq="B")
+    factor = rng.normal(0.0004, 0.01, size=n_days)
+    return pd.DataFrame(
+        {
+            "TECH": 1.4 * factor + rng.normal(0.0005, 0.012, size=n_days),
+            "UTIL": 0.4 * factor + rng.normal(0.0002, 0.005, size=n_days),
+            "HLTH": 0.8 * factor + rng.normal(0.0003, 0.008, size=n_days),
+        },
+        index=dates,
+    )
+
+
+def test_optimize_portfolio_constraints_and_frontier():
+    returns_df = _make_synthetic_multi_asset_returns(n_days=260, seed=7)
+    opt = optimize_portfolio(returns_df, rf_rate=0.04, use_ledoit_wolf=False)
+
+    assert opt["use_ledoit_wolf"] is False
+    assert len(opt["efficient_frontier"]) == 30
+
+    for key in ("max_sharpe", "min_volatility"):
+        weights = opt[key]["weights"]
+        assert set(weights.keys()) == {"TECH", "UTIL", "HLTH"}
+        vals = np.array(list(weights.values()))
+        assert np.all(vals >= -1e-9)
+        assert np.all(vals <= 1.0 + 1e-9)
+        assert pytest.approx(float(vals.sum()), abs=1e-6) == 1.0
+
+    for pt in opt["efficient_frontier"]:
+        fw = np.array(list(pt["weights"].values()))
+        assert np.all(fw >= -1e-9)
+        assert pytest.approx(float(fw.sum()), abs=1e-6) == 1.0
+
+    assert opt["min_volatility"]["volatility"] <= opt["max_sharpe"]["volatility"] + 1e-7
+    assert opt["max_sharpe"]["sharpe"] >= opt["min_volatility"]["sharpe"] - 1e-7
+
+
+def test_ledoit_wolf_shrinkage_and_oos_comparison():
+    returns_df = _make_synthetic_multi_asset_returns(n_days=240, seed=99)
+    opt_sample = optimize_portfolio(returns_df, use_ledoit_wolf=False)
+    opt_lw = optimize_portfolio(returns_df, use_ledoit_wolf=True)
+
+    assert opt_lw["use_ledoit_wolf"] is True
+    assert not np.allclose(
+        opt_sample["covariance_matrix"].to_numpy(),
+        opt_lw["covariance_matrix"].to_numpy(),
+    )
+
+    lw_weights = np.array(list(opt_lw["max_sharpe"]["weights"].values()))
+    assert np.all(lw_weights >= -1e-9)
+    assert pytest.approx(float(lw_weights.sum()), abs=1e-6) == 1.0
+
+    oos = compare_covariance_oos_volatility(returns_df, split_ratio=0.7)
+    assert oos["train_days"] == 168
+    assert oos["test_days"] == 72
+    assert oos["sample_oos_vol"] > 0.0
+    assert oos["ledoit_wolf_oos_vol"] > 0.0
+    assert pytest.approx(oos["oos_vol_diff"], abs=1e-10) == (
+        oos["ledoit_wolf_oos_vol"] - oos["sample_oos_vol"]
+    )
+
+
+def test_monte_carlo_gbm_reproducibility_and_cvar_ordering():
+    returns_df = _make_synthetic_multi_asset_returns(n_days=200, seed=11)
+    weights = {"TECH": 0.4, "UTIL": 0.3, "HLTH": 0.3}
+
+    mc_a = run_monte_carlo_gbm(returns_df, weights, n_paths=1000, n_days=252, seed=42)
+    mc_b = run_monte_carlo_gbm(returns_df, weights, n_paths=1000, n_days=252, seed=42)
+    mc_c = run_monte_carlo_gbm(returns_df, weights, n_paths=1000, n_days=252, seed=99)
+
+    assert len(mc_a["days"]) == 252
+    assert len(mc_a["terminal_returns"]) == 1000
+    assert len(mc_a["percentile_paths"]["p5"]) == 252
+    assert len(mc_a["percentile_paths"]["p50"]) == 252
+    assert len(mc_a["percentile_paths"]["p95"]) == 252
+
+    assert np.allclose(mc_a["terminal_returns"], mc_b["terminal_returns"])
+    assert mc_a["var_95"] == mc_b["var_95"]
+    assert mc_a["cvar_95"] == mc_b["cvar_95"]
+    assert not np.allclose(mc_a["terminal_returns"], mc_c["terminal_returns"])
+
+    assert np.all(mc_a["percentile_paths"]["p5"] <= mc_a["percentile_paths"]["p50"] + 1e-12)
+    assert np.all(mc_a["percentile_paths"]["p50"] <= mc_a["percentile_paths"]["p95"] + 1e-12)
+    assert mc_a["cvar_95"] <= mc_a["var_95"]
+
+
+def test_monte_carlo_handles_collinear_assets():
+    dates = _make_dates(60)
+    base = np.linspace(-0.02, 0.02, 60)
+    collinear_df = pd.DataFrame({"A": base, "B": base.copy()}, index=dates)
+    mc = run_monte_carlo_gbm(collinear_df, [0.5, 0.5], n_paths=100, n_days=20, seed=5)
+    assert np.all(np.isfinite(mc["terminal_returns"]))
+    assert mc["cvar_95"] <= mc["var_95"]
+
+
+def test_pca_decomposition_variance_sums_to_one():
+    returns_df = _make_synthetic_multi_asset_returns(n_days=180, seed=21)
+    pca = compute_pca_decomposition(returns_df)
+
+    evr = pca["explained_variance_ratio"]
+    assert len(evr) == 3
+    assert np.all(evr >= 0.0)
+    assert np.all(np.diff(evr) <= 1e-12)
+    assert pytest.approx(float(np.sum(evr)), abs=1e-6) == 1.0
+    assert pytest.approx(float(pca["cumulative_variance_ratio"][-1]), abs=1e-6) == 1.0
+
+    pc1 = np.array(list(pca["top_component_loadings"].values()))
+    assert pytest.approx(float(np.sum(pc1 ** 2)), abs=1e-6) == 1.0
+
+
+def test_run_stress_tests_covered_and_uncovered_windows():
+    # Covered case: 2020-01-02 through 2023-01-02
+    dates = pd.date_range("2020-01-02", "2023-01-02", freq="B")
+    ret_df = pd.DataFrame(
+        {
+            "RISKY": np.full(len(dates), 0.0005),
+            "SAFE": np.full(len(dates), 0.0002),
+        },
+        index=dates,
+    )
+    covid_mask = (dates >= "2020-02-19") & (dates <= "2020-03-23")
+    ret_df.loc[covid_mask, "RISKY"] = -0.02
+    ret_df.loc[covid_mask, "SAFE"] = 0.0
+
+    rate_mask = (dates >= "2022-01-03") & (dates <= "2022-10-12")
+    ret_df.loc[rate_mask, "RISKY"] = -0.003
+    ret_df.loc[rate_mask, "SAFE"] = -0.0005
+
+    stress = run_stress_tests(
+        ret_df,
+        current_weights={"RISKY": 1.0, "SAFE": 0.0},
+        max_sharpe_weights={"RISKY": 0.0, "SAFE": 1.0},
+    )
+    assert len(stress) == 2
+
+    covid = stress[0]
+    assert covid["scenario"] == "2020 COVID Crash"
+    expected_covid_ret = float((1.0 - 0.02) ** covid["trading_days"] - 1.0)
+    assert pytest.approx(covid["current_total_return"], rel=1e-6) == expected_covid_ret
+    assert pytest.approx(covid["current_max_drawdown"], rel=1e-6) == expected_covid_ret
+    assert pytest.approx(covid["max_sharpe_total_return"], abs=1e-12) == 0.0
+    assert pytest.approx(covid["max_sharpe_max_drawdown"], abs=1e-12) == 0.0
+
+    rate_hike = stress[1]
+    assert rate_hike["scenario"] == "2022 Rate-Hike Drawdown"
+    assert rate_hike["current_max_drawdown"] < rate_hike["max_sharpe_max_drawdown"]
+
+    # Uncovered recent window should return empty list
+    recent_df = _make_synthetic_multi_asset_returns(n_days=60, seed=3)
+    assert run_stress_tests(recent_df, [0.5, 0.3, 0.2], [0.2, 0.5, 0.3]) == []
