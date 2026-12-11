@@ -1,26 +1,27 @@
 
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 import time
-from datetime import datetime, time as dtime
+from datetime import datetime
+from datetime import time as dtime
 
-import streamlit as st
-import plotly.graph_objs as go
-import plotly.express as px
 import pandas as pd
+import plotly.express as px
+import plotly.graph_objs as go
 import pytz
+import streamlit as st
 
-from agent import run_quant_agent, run_portfolio_analysis
-from tools import get_stock_metrics, get_stock_history, get_news, get_news_items
-from quant_engine import (
-    compute_returns,
-    compute_portfolio_metrics,
-    compute_correlation_matrix,
-)
+from agent import run_portfolio_analysis, run_quant_agent
 from backtest_engine import run_strategy_backtest
-
+from quant_engine import (
+    compute_correlation_matrix,
+    compute_portfolio_metrics,
+    compute_returns,
+)
+from tools import get_news, get_news_items, get_stock_history, get_stock_metrics
 
 st.set_page_config(
     page_title="QuantInsight | Pro Terminal",
@@ -315,8 +316,8 @@ if "results_df" in st.session_state:
             fig_risk.update_layout(
                 template="plotly_dark",
                 height=300,
-                margin=dict(t=40, b=0, l=0, r=0),
-                coloraxis_colorbar=dict(title="Risk Score"),
+                margin={"t": 40, "b": 0, "l": 0, "r": 0},
+                coloraxis_colorbar={"title": "Risk Score"},
             )
             st.plotly_chart(fig_risk, use_container_width=True)
 
@@ -345,7 +346,7 @@ if "results_df" in st.session_state:
                     fig.add_trace(go.Scatter(
                         x=hist.index,
                         y=hist["Close"].rolling(window=20).mean(),
-                        line=dict(color="#00d4ff", width=1.5),
+                        line={"color": "#00d4ff", "width": 1.5},
                         name="MA20",
                     ))
 
@@ -354,7 +355,7 @@ if "results_df" in st.session_state:
                     fig.add_trace(go.Scatter(
                         x=hist.index,
                         y=hist["Close"].rolling(window=50).mean(),
-                        line=dict(color="#ffaa00", width=1.5, dash="dot"),
+                        line={"color": "#ffaa00", "width": 1.5, "dash": "dot"},
                         name="MA50",
                     ))
 
@@ -362,8 +363,8 @@ if "results_df" in st.session_state:
                     template="plotly_dark",
                     xaxis_rangeslider_visible=False,
                     height=420,
-                    margin=dict(t=10, b=0, l=10, r=10),
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02),
+                    margin={"t": 10, "b": 0, "l": 10, "r": 10},
+                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
                 )
                 st.plotly_chart(fig, use_container_width=True)
 
@@ -545,7 +546,7 @@ if "results_df" in st.session_state:
                         y=port_cum.values,
                         mode="lines",
                         name="Portfolio",
-                        line=dict(color="#00d4ff", width=2),
+                        line={"color": "#00d4ff", "width": 2},
                     ))
                     if metrics["benchmark_cumulative_returns"] is not None:
                         bench_cum = metrics["benchmark_cumulative_returns"] * 100
@@ -554,15 +555,15 @@ if "results_df" in st.session_state:
                             y=bench_cum.values,
                             mode="lines",
                             name="SPY",
-                            line=dict(color="#ffaa00", width=2, dash="dot"),
+                            line={"color": "#ffaa00", "width": 2, "dash": "dot"},
                         ))
                     fig_cum.update_layout(
                         title="Cumulative Return: Portfolio vs SPY (%)",
                         template="plotly_dark",
                         height=360,
-                        margin=dict(t=40, b=10, l=10, r=10),
+                        margin={"t": 40, "b": 10, "l": 10, "r": 10},
                         yaxis_title="Return (%)",
-                        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
                     )
                     st.plotly_chart(fig_cum, use_container_width=True)
 
@@ -575,14 +576,14 @@ if "results_df" in st.session_state:
                         mode="lines",
                         fill="tozeroy",
                         name="Drawdown",
-                        line=dict(color="#ff4b4b", width=1.5),
+                        line={"color": "#ff4b4b", "width": 1.5},
                         fillcolor="rgba(255, 75, 75, 0.25)",
                     ))
                     fig_dd.update_layout(
                         title="Underwater Drawdown (%)",
                         template="plotly_dark",
                         height=360,
-                        margin=dict(t=40, b=10, l=10, r=10),
+                        margin={"t": 40, "b": 10, "l": 10, "r": 10},
                         yaxis_title="Drawdown (%)",
                     )
                     st.plotly_chart(fig_dd, use_container_width=True)
@@ -599,7 +600,7 @@ if "results_df" in st.session_state:
                 fig_corr.update_layout(
                     template="plotly_dark",
                     height=380,
-                    margin=dict(t=40, b=10, l=10, r=10),
+                    margin={"t": 40, "b": 10, "l": 10, "r": 10},
                 )
                 st.plotly_chart(fig_corr, use_container_width=True)
 
@@ -711,23 +712,23 @@ if "results_df" in st.session_state:
                         y=strat_eq.values,
                         mode="lines",
                         name=f"{bt_strategy} ($)",
-                        line=dict(color="#00d4ff", width=2.2),
+                        line={"color": "#00d4ff", "width": 2.2},
                     ))
                     fig_bt.add_trace(go.Scatter(
                         x=bh_eq.index,
                         y=bh_eq.values,
                         mode="lines",
                         name="Buy & Hold ($)",
-                        line=dict(color="#ffaa00", width=2, dash="dot"),
+                        line={"color": "#ffaa00", "width": 2, "dash": "dot"},
                     ))
                     fig_bt.update_layout(
                         title=f"Equity Curve ($10,000 Initial Capital) — {bt_ticker}",
                         template="plotly_dark",
                         height=400,
-                        margin=dict(t=45, b=10, l=10, r=10),
+                        margin={"t": 45, "b": 10, "l": 10, "r": 10},
                         yaxis_title="Portfolio Value ($)",
                         yaxis_tickprefix="$",
-                        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
                     )
                     st.plotly_chart(fig_bt, use_container_width=True)
 
