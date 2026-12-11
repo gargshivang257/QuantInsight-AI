@@ -1,3 +1,4 @@
+import logging
 import xml.etree.ElementTree as ET
 
 import pandas as pd
@@ -6,12 +7,14 @@ import streamlit as st
 import yfinance as yf
 from textblob import TextBlob
 
-from backtest_engine import compute_rsi_wilder
 from quant_engine import (
     BENCHMARK_OPTIONS,
+    compute_rsi_wilder,
     get_default_risk_free_rate,
     validate_and_align_prices,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "BENCHMARK_OPTIONS",
@@ -248,7 +251,7 @@ def _fetch_rss_news(ticker: str, limit: int = 5) -> list[dict[str, str]]:
             if items:
                 return items
         except Exception as e:  # noqa: BLE001 — resilient RSS fallback boundary
-            print(f"[_fetch_rss_news] Error for {upper} ({default_pub}): {e}")
+            logger.warning("[_fetch_rss_news] Error for %s (%s): %s", upper, default_pub, e)
 
     return []
 
@@ -261,7 +264,7 @@ def _get_news_items_cached(symbol: str, limit: int = 5) -> list[dict[str, str]]:
         if items:
             return items
     except Exception as e:  # noqa: BLE001 — resilient news fetch boundary
-        print(f"[get_news_items] yfinance error for {symbol}: {e}")
+        logger.warning("[get_news_items] yfinance error for %s: %s", symbol, e)
 
     items = _fetch_rss_news(symbol, limit=limit)
     if not items:

@@ -89,9 +89,9 @@ def test_apptest_duplicate_tickers_prevent_duplicate_key_error(offline_market_mo
     at.run()
     assert not at.exception
 
-    # Weight inputs should be deduplicated to AAPL and MSFT only
-    weight_labels = [ni.label for ni in at.sidebar.number_input if ni.label.endswith(" weight")]
-    assert weight_labels == ["AAPL weight", "MSFT weight"]
+    # Weight editor should have deduplicated AAPL and MSFT only (2 rows)
+    weight_keys = [k for k in at.session_state.filtered_state if k.startswith("weights_editor_")]
+    assert weight_keys == ["weights_editor_AAPL_MSFT"]
 
     # Clicking EXECUTE ANALYSIS should also run cleanly without duplicate rows or keys
     exec_btn = next(b for b in at.sidebar.button if b.label == "EXECUTE ANALYSIS")
@@ -213,3 +213,69 @@ def test_apptest_handles_none_rsi_and_ma50_without_exception(offline_market_mock
     assert not at.exception
     mean_rsi_metric = next(m for m in at.metric if m.label == "Mean RSI")
     assert mean_rsi_metric.value == "N/A"
+
+
+def test_apptest_lazy_ai_refresh_single_asset_guard_and_subset_warning(offline_market_mocks, monkeypatch):
+    import agent as agent_mod
+
+    ai_calls = []
+    orig_portfolio_fn = agent_mod.run_portfolio_analysis
+
+    def spy_portfolio(*args, **kwargs):
+        ai_calls.append(kwargs.get("benchmark"))
+        return orig_portfolio_fn(*args, **kwargs)
+
+    monkeypatch.setattr(agent_mod, "run_portfolio_analysis", spy_portfolio)
+
+    # 1. Single-ticker portfolio + Rf tweak does not synchronously re-call run_portfolio_analysis
+    at = AppTest.from_file(APP_PATH, default_timeout=20)
+    at.run()
+    at.sidebar.text_input(key="tickers_input").set_value("AAPL")
+    at.run()
+    exec_btn = next(b for b in at.sidebar.button if b.label == "EXECUTE ANALYSIS")
+    exec_btn.click()
+    at.run()
+    assert not at.exception
+    assert len(ai_calls) == 1
+
+    # Tweaking Rf must NOT re-run run_portfolio_analysis synchronously
+    at.sidebar.number_input(key="risk_free_rate_pct").set_value(7.5)
+    at.run()
+    assert not at.exception
+    assert len(ai_calls) == 1
+
+    # Clicking Refresh AI Synthesis triggers re-run explicitly
+    refresh_btn = next(b for b in at.button if b.label == "Refresh AI Synthesis")
+    refresh_btn.click()
+    at.run()
+    assert not at.exception
+    assert len(ai_calls) == 2
+
+    # 2. Mixed US/India + subset missing history warning
+    def subset_ticker(sym: str):
+        if sym == "MISSING":
+            return SimpleNamespace(
+                history=lambda period="3mo": (
+                    _make_synthetic_ohlcv(sym, period="6mo")
+                    if period == "6mo"
+                    else pd.DataFrame()
+                ),
+                news=[],
+            )
+        return SimpleNamespace(
+            history=lambda period="3mo": _make_synthetic_ohlcv(sym, period=period),
+            news=[],
+        )
+
+    monkeypatch.setattr(tools.yf, "Ticker", subset_ticker)
+    st.cache_data.clear()
+    tools.get_stock_metrics.clear()
+    tools.get_stock_history.clear()
+
+    at.sidebar.text_input(key="tickers_input").set_value("AAPL, RELIANCE.NS, MISSING")
+    at.run()
+    exec_btn = next(b for b in at.sidebar.button if b.label == "EXECUTE ANALYSIS")
+    exec_btn.click()
+    at.run()
+    assert not at.exception
+    assert any("MISSING" in w.value and "excluded" in w.value for w in at.warning)

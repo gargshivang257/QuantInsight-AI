@@ -95,6 +95,51 @@ def _normalize_calendar_index(obj: pd.Series | pd.DataFrame) -> pd.Series | pd.D
     return out.sort_index()
 
 
+def extract_close_series(prices: pd.Series | pd.DataFrame) -> pd.Series:
+    """Extract a clean, sorted, normalized, tz-naive positive Close price Series."""
+    if isinstance(prices, pd.DataFrame):
+        if prices.empty:
+            return pd.Series(dtype=float)
+        if isinstance(prices.columns, pd.MultiIndex):
+            if "Close" in prices.columns.get_level_values(0):
+                close_obj = prices["Close"]
+                close = close_obj.iloc[:, 0] if isinstance(close_obj, pd.DataFrame) else close_obj
+            else:
+                raise ValueError("MultiIndex DataFrame must contain a 'Close' level.")
+        elif "Close" in prices.columns:
+            close = prices["Close"]
+        elif prices.shape[1] == 1:
+            close = prices.iloc[:, 0]
+        else:
+            raise ValueError("DataFrame must contain a 'Close' column.")
+    elif isinstance(prices, pd.Series):
+        close = prices
+    else:
+        raise TypeError("prices must be a pandas Series or DataFrame.")
+
+    out = pd.to_numeric(close, errors="coerce").dropna().astype(float).copy()
+    out = out[np.isfinite(out) & (out > 0.0)]
+    return _normalize_calendar_index(out)
+
+
+def compute_rsi_wilder(close: pd.Series, period: int = 14) -> pd.Series:
+    """Compute Wilder's EMA-based RSI with zero-loss / flat-series guards."""
+    if period < 1:
+        raise ValueError("RSI period must be >= 1.")
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+
+    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    both_zero = (avg_gain == 0.0) & (avg_loss == 0.0)
+    only_loss_zero = (avg_loss == 0.0) & (avg_gain > 0.0)
+    return rsi.mask(only_loss_zero, 100.0).mask(both_zero, 50.0)
+
+
 def _coerce_close_series(ticker: str, data: pd.Series | pd.DataFrame) -> pd.Series:
     """Extract a numeric Close price series from a Series or OHLCV DataFrame."""
     if isinstance(data, pd.DataFrame):

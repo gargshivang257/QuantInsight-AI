@@ -17,6 +17,10 @@ from sklearn.neural_network import MLPRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from quant_engine import extract_close_series
+
+_extract_close_series = extract_close_series
+
 TRADING_DAYS_PER_YEAR = 252
 MIN_HMM_OBSERVATIONS = 30
 MIN_VOL_MLP_OBSERVATIONS = 60
@@ -43,35 +47,6 @@ REGIME_COLORS: dict[str, str] = {
     "Normal": "#00d4ff",
     "High-Vol Stress": "#ff4b4b",
 }
-
-
-def _extract_close_series(prices: pd.Series | pd.DataFrame) -> pd.Series:
-    """Extract a clean, sorted, tz-naive positive Close price Series."""
-    if isinstance(prices, pd.DataFrame):
-        if prices.empty:
-            return pd.Series(dtype=float)
-        if isinstance(prices.columns, pd.MultiIndex):
-            if "Close" in prices.columns.get_level_values(0):
-                close_obj = prices["Close"]
-                close = close_obj.iloc[:, 0] if isinstance(close_obj, pd.DataFrame) else close_obj
-            else:
-                raise ValueError("MultiIndex DataFrame must contain a 'Close' level.")
-        elif "Close" in prices.columns:
-            close = prices["Close"]
-        elif prices.shape[1] == 1:
-            close = prices.iloc[:, 0]
-        else:
-            raise ValueError("DataFrame must contain a 'Close' column.")
-    elif isinstance(prices, pd.Series):
-        close = prices
-    else:
-        raise TypeError("prices must be a pandas Series or DataFrame.")
-
-    out = pd.to_numeric(close, errors="coerce").dropna().astype(float).copy()
-    out = out[out > 0.0]
-    if isinstance(out.index, pd.DatetimeIndex) and out.index.tz is not None:
-        out.index = out.index.tz_localize(None)
-    return out.sort_index()
 
 
 def build_regime_features(
@@ -186,10 +161,19 @@ def _compute_avg_regime_duration(regime_ids: np.ndarray) -> float:
     return float(np.mean(run_ends - run_starts))
 
 
+def _has_sufficient_hmm_variance(x_seq: np.ndarray) -> bool:
+    """Return True when feature matrix has non-zero variance and >= 3 distinct rows."""
+    if len(x_seq) < 3:
+        return False
+    if np.all(np.std(x_seq, axis=0) < 1e-10):
+        return False
+    return len(np.unique(np.round(x_seq, 10), axis=0)) >= 3
+
+
 def fit_hmm_regimes(
     prices: pd.Series | pd.DataFrame,
     vol_window: int = DEFAULT_VOL_WINDOW,
-    train_fraction: float = DEFAULT_TRAIN_FRACTION,
+    train_fraction: float | None = None,
     refit_step: int | None = DEFAULT_REFIT_STEP,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -202,7 +186,9 @@ def fit_hmm_regimes(
     Args:
         prices: Close price Series or OHLCV DataFrame.
         vol_window: Rolling realized volatility window in trading days.
-        train_fraction: Initial in-sample fraction used when series is short or ``refit_step`` is None.
+        train_fraction: Initial in-sample fraction. When provided explicitly, overrides
+            the default 90-day cutoff; when ``None``, uses 90 days on >=150 rows with
+            ``refit_step`` enabled (for prefix-length invariance) or 0.6 otherwise.
         refit_step: Expanding walk-forward refit cadence in trading days; ``None`` disables refitting
             after the initial split.
         seed: Random seed for reproducible HMM initialization.
@@ -211,7 +197,7 @@ def fit_hmm_regimes(
         Dict with ``regimes`` DataFrame, ``transition_matrix`` DataFrame, ``regime_stats`` DataFrame,
         ``validation_metrics`` dict, ``current_regime`` dict, ``vol_window``, and ``warning``.
     """
-    if not 0.2 <= train_fraction <= 0.9:
+    if train_fraction is not None and not 0.2 <= train_fraction <= 0.9:
         raise ValueError("train_fraction must be between 0.2 and 0.9.")
     if refit_step is not None and refit_step < 1:
         raise ValueError("refit_step must be >= 1 or None.")
@@ -232,12 +218,13 @@ def fit_hmm_regimes(
         ]
     )
 
-    if refit_step is not None and n_obs >= 150:
+    if train_fraction is not None:
+        init_train = max(20, min(int(n_obs * train_fraction), n_obs - 5))
+    elif refit_step is not None and n_obs >= 150:
         # Length-invariant initial training cutoff for walk-forward causality on >=150 rows.
         init_train = DEFAULT_INITIAL_TRAIN_OBS
     else:
-        init_train = int(n_obs * train_fraction)
-        init_train = max(20, min(init_train, n_obs - 5))
+        init_train = max(20, min(int(n_obs * DEFAULT_TRAIN_FRACTION), n_obs - 5))
 
     warning: str | None = None
     if n_obs < 120:
@@ -245,6 +232,70 @@ def fit_hmm_regimes(
             f"Short history ({n_obs} feature days < 120); HMM regime estimates and walk-forward "
             "validation may have higher variance."
         )
+
+    # Short-circuit constant / zero-variance series cleanly before KMeans/GaussianHMM
+    if not _has_sufficient_hmm_variance(x_all):
+        regimes_df = features.copy()
+        regimes_df["is_warmup"] = False
+        regimes_df.iloc[:init_train, regimes_df.columns.get_loc("is_warmup")] = True
+        regimes_df["regime_id"] = 0
+        regimes_df["regime_label"] = CANONICAL_LABELS[0]
+        regimes_df["p_low_vol"] = 1.0
+        regimes_df["p_normal"] = 0.0
+        regimes_df["p_stress"] = 0.0
+
+        warmup_mask = regimes_df["is_warmup"]
+        regimes_df.loc[warmup_mask, ["p_low_vol", "p_normal", "p_stress"]] = np.nan
+        regimes_df.loc[warmup_mask, "regime_id"] = -1
+        regimes_df.loc[warmup_mask, "regime_label"] = "Warmup"
+
+        transition_matrix = pd.DataFrame(
+            np.eye(3, dtype=float),
+            index=ORDERED_REGIME_LABELS,
+            columns=ORDERED_REGIME_LABELS,
+        )
+        n_oos = int((~warmup_mask).sum())
+        stats_rows = [
+            {
+                "regime_id": rid,
+                "regime_label": label,
+                "mean_return": float(regimes_df.loc[~warmup_mask, "log_return"].mean() * TRADING_DAYS_PER_YEAR)
+                if rid == 0 and n_oos > 0
+                else 0.0,
+                "annualized_vol": 0.0,
+                "occupancy_pct": 100.0 if rid == 0 and n_oos > 0 else 0.0,
+                "days": n_oos if rid == 0 else 0,
+                "model_annualized_vol": 0.0,
+            }
+            for rid, label in CANONICAL_LABELS.items()
+        ]
+        last_row = regimes_df.iloc[-1]
+        return {
+            "regimes": regimes_df,
+            "transition_matrix": transition_matrix,
+            "regime_stats": pd.DataFrame(stats_rows),
+            "validation_metrics": {
+                "oos_log_likelihood": 0.0,
+                "oos_mean_log_likelihood": 0.0,
+                "oos_observations": n_oos,
+                "initial_train_observations": init_train,
+                "train_observations": init_train,
+                "n_refits": 0,
+                "regime_persistence": 1.0,
+                "mean_diagonal_transition": 1.0,
+                "avg_regime_duration_days": float(n_oos),
+            },
+            "current_regime": {
+                "date": regimes_df.index[-1],
+                "regime_id": int(last_row["regime_id"]),
+                "regime_label": str(last_row["regime_label"]),
+                "p_low_vol": float(last_row["p_low_vol"]),
+                "p_normal": float(last_row["p_normal"]),
+                "p_stress": float(last_row["p_stress"]),
+            },
+            "vol_window": vol_window,
+            "warning": "Constant or zero-variance price series detected; HMM defaulted to Low-Vol state.",
+        }
 
     causal_probs = np.zeros((n_obs, 3), dtype=float)
     oos_step_lls: list[float] = []
@@ -257,14 +308,16 @@ def fit_hmm_regimes(
 
     latest_model = init_model
     latest_order = init_order
+    last_train_obs = init_train
     n_refits = 0
 
     step = refit_step if refit_step is not None else (n_obs - init_train)
     for block_start in range(init_train, n_obs, step):
         block_end = min(block_start + step, n_obs)
-        if block_start > init_train and refit_step is not None:
+        if block_start > init_train and refit_step is not None and _has_sufficient_hmm_variance(x_all[:block_start]):
             latest_model = _fit_gaussian_hmm(x_all[:block_start], seed=seed)
             latest_order = _canonical_state_order(latest_model)
+            last_train_obs = block_start
             n_refits += 1
 
         block_probs, block_lls = _causal_forward_filter(latest_model, x_all[:block_end])
@@ -347,7 +400,8 @@ def fit_hmm_regimes(
         "oos_log_likelihood": oos_total_ll,
         "oos_mean_log_likelihood": oos_mean_ll,
         "oos_observations": len(oos_step_lls),
-        "train_observations": init_train,
+        "initial_train_observations": init_train,
+        "train_observations": last_train_obs,
         "n_refits": n_refits,
         "regime_persistence": persistence,
         "mean_diagonal_transition": mean_diag_trans,
