@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -252,3 +255,33 @@ def test_generate_tearsheet_html_and_markdown_complete_and_escaped():
     minimal_md = generate_tearsheet_markdown(minimal_metrics)
     assert "Optimization results were not included" in minimal_html
     assert "Optimization results were not included" in minimal_md
+
+
+def _load_currency_symbol_fn():
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    source = app_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_currency_symbol":
+            mod = ast.Module(body=[node], type_ignores=[])
+            namespace: dict[str, object] = {}
+            exec(compile(mod, str(app_path), "exec"), namespace)  # noqa: S102
+            return namespace["_currency_symbol"]
+    raise AssertionError("_currency_symbol helper not found in app.py")
+
+
+def test_currency_symbol_indian_and_us_tickers():
+    currency_symbol = _load_currency_symbol_fn()
+
+    assert currency_symbol("RELIANCE.NS") == "₹"
+    assert currency_symbol("tcs.ns") == "₹"
+    assert currency_symbol("500325.BO") == "₹"
+    assert currency_symbol("tatamotors.bo") == "₹"
+    assert currency_symbol("^NSEI") == "₹"
+    assert currency_symbol("^nsei") == "₹"
+    assert currency_symbol("^BSESN") == "₹"
+    assert currency_symbol("^bsesn") == "₹"
+    assert currency_symbol("AAPL") == "$"
+    assert currency_symbol("SPY") == "$"
+    assert currency_symbol("BTC-USD") == "$"
+

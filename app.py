@@ -550,13 +550,21 @@ def _cached_ticker_quote(ticker: str) -> dict[str, float] | None:
     return {"price": latest, "pct_change": pct_change}
 
 
+def _currency_symbol(ticker: str) -> str:
+    """Return '₹' for Indian NSE/BSE tickers and indices, '$' otherwise."""
+    upper = ticker.strip().upper()
+    if upper.endswith((".NS", ".BO")) or upper in {"^NSEI", "^BSESN"}:
+        return "₹"
+    return "$"
+
+
 def _render_ticker_strip(tickers: list[str]) -> None:
     if not tickers:
         return
     pills: list[str] = []
     for ticker in tickers[:10]:
         quote = _cached_ticker_quote(ticker)
-        currency = "₹" if ticker.endswith((".NS", ".BO")) else "$"
+        currency = _currency_symbol(ticker)
         if quote is None:
             price_str = "N/A"
             chg_str = "--"
@@ -976,11 +984,15 @@ if "results_df" in st.session_state:
 
             display_df = df.drop(columns=["News"]).copy()
             styled = display_df.style.format({
-                "Price":      "${:.2f}",
                 "RSI":        "{:.2f}",
-                "MA50":       "${:.2f}",
                 "Risk Score": "{:.0f}",
             })
+            for idx, row_ticker in display_df["Ticker"].items():
+                sym = _currency_symbol(str(row_ticker))
+                styled = styled.format(
+                    {"Price": f"{sym}{{:,.2f}}", "MA50": f"{sym}{{:,.2f}}"},
+                    subset=pd.IndexSlice[[idx], ["Price", "MA50"]],
+                )
             st.dataframe(styled, use_container_width=True, hide_index=True)
 
         with col_risk:
@@ -1009,6 +1021,7 @@ if "results_df" in st.session_state:
                     st.warning(f"No charting data available for {ticker} in the selected timeframe.")
                     continue
 
+                tech_sym = _currency_symbol(ticker)
                 fig = go.Figure(data=[go.Candlestick(
                     x=hist.index,
                     open=hist["Open"],
@@ -1028,6 +1041,7 @@ if "results_df" in st.session_state:
                         y=hist["Close"].rolling(window=20).mean(),
                         line={"color": "#3B82F6", "width": 1.6},
                         name="MA20",
+                        hovertemplate=f"{tech_sym}%{{y:,.2f}}<extra></extra>",
                     ))
 
                 if len(hist) >= 50:
@@ -1036,6 +1050,7 @@ if "results_df" in st.session_state:
                         y=hist["Close"].rolling(window=50).mean(),
                         line={"color": "#F59E0B", "width": 1.6, "dash": "dot"},
                         name="MA50",
+                        hovertemplate=f"{tech_sym}%{{y:,.2f}}<extra></extra>",
                     ))
 
                 style_plotly_chart(
@@ -1047,6 +1062,8 @@ if "results_df" in st.session_state:
                     xaxis_rangeslider_visible=False,
                     height=440,
                     margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                    yaxis_title=f"Price ({tech_sym})",
+                    yaxis_tickprefix=tech_sym,
                     legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                 )
                 st.plotly_chart(fig, use_container_width=True)
@@ -1690,6 +1707,7 @@ if "results_df" in st.session_state:
                 )
 
                 # Interactive price chart with causal regime background bands
+                sym = _currency_symbol(hmm_ticker)
                 fig_reg = go.Figure()
                 fig_reg.add_trace(
                     go.Scatter(
@@ -1698,6 +1716,7 @@ if "results_df" in st.session_state:
                         mode="lines",
                         name=f"{hmm_ticker} Close",
                         line={"color": "#E5E7EB", "width": 2.0},
+                        hovertemplate=f"{sym}%{{y:,.2f}}<extra></extra>",
                     )
                 )
 
@@ -1745,8 +1764,8 @@ if "results_df" in st.session_state:
                 fig_reg.update_layout(
                     height=440,
                     margin={"t": 72, "b": 12, "l": 12, "r": 12},
-                    yaxis_title="Close Price ($)",
-                    yaxis_tickprefix="$",
+                    yaxis_title=f"Close Price ({sym})",
+                    yaxis_tickprefix=sym,
                     legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                 )
                 st.plotly_chart(fig_reg, use_container_width=True)
@@ -2060,6 +2079,7 @@ if "results_df" in st.session_state:
                     b5.metric("B&H Win Rate", f"{b_m['win_rate_pct']:.1f}%")
                     b6.metric("B&H Trades", f"{b_m['num_trades']}")
 
+                    bt_sym = _currency_symbol(bt_ticker)
                     fig_bt = go.Figure()
                     strat_eq = bt_res["strategy_equity"]
                     bh_eq = bt_res["buy_hold_equity"]
@@ -2068,11 +2088,12 @@ if "results_df" in st.session_state:
                         y=strat_eq.values,
                         mode="lines",
                         name=(
-                            f"{bt_strategy} (HMM Filtered $)"
+                            f"{bt_strategy} (HMM Filtered {bt_sym})"
                             if bt_res["regime_filter_active"]
-                            else f"{bt_strategy} ($)"
+                            else f"{bt_strategy} ({bt_sym})"
                         ),
                         line={"color": "#3B82F6", "width": 2.2},
+                        hovertemplate=f"{bt_sym}%{{y:,.2f}}<extra></extra>",
                     ))
                     if bt_res["regime_filter_active"]:
                         unfilt_eq = bt_res["unfiltered_equity"]
@@ -2080,26 +2101,28 @@ if "results_df" in st.session_state:
                             x=unfilt_eq.index,
                             y=unfilt_eq.values,
                             mode="lines",
-                            name=f"{bt_strategy} (Unfiltered $)",
+                            name=f"{bt_strategy} (Unfiltered {bt_sym})",
                             line={"color": "#8B5CF6", "width": 1.8, "dash": "dash"},
+                            hovertemplate=f"{bt_sym}%{{y:,.2f}}<extra></extra>",
                         ))
                     fig_bt.add_trace(go.Scatter(
                         x=bh_eq.index,
                         y=bh_eq.values,
                         mode="lines",
-                        name="Buy & Hold ($)",
+                        name=f"Buy & Hold ({bt_sym})",
                         line={"color": "#F59E0B", "width": 1.8, "dash": "dot"},
+                        hovertemplate=f"{bt_sym}%{{y:,.2f}}<extra></extra>",
                     ))
                     style_plotly_chart(
                         fig_bt,
-                        title=f"Equity Curve ($10,000 Initial Capital) — {bt_ticker}",
+                        title=f"Equity Curve ({bt_sym}10,000 Initial Capital) — {bt_ticker}",
                         show_ranges=True,
                     )
                     fig_bt.update_layout(
                         height=420,
                         margin={"t": 72, "b": 12, "l": 12, "r": 12},
-                        yaxis_title="Portfolio Value ($)",
-                        yaxis_tickprefix="$",
+                        yaxis_title=f"Portfolio Value ({bt_sym})",
+                        yaxis_tickprefix=bt_sym,
                         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
                     )
                     st.plotly_chart(fig_bt, use_container_width=True)
@@ -2113,8 +2136,8 @@ if "results_df" in st.session_state:
                             log_disp["Entry Date"] = pd.to_datetime(log_disp["Entry Date"]).dt.strftime("%Y-%m-%d")
                             log_disp["Exit Date"] = pd.to_datetime(log_disp["Exit Date"]).dt.strftime("%Y-%m-%d")
                             styled_log = log_disp.style.format({
-                                "Entry Price": "${:.2f}",
-                                "Exit Price": "${:.2f}",
+                                "Entry Price": f"{bt_sym}{{:,.2f}}",
+                                "Exit Price": f"{bt_sym}{{:,.2f}}",
                                 "Return %": "{:+.2f}%",
                             })
                             st.dataframe(styled_log, use_container_width=True, hide_index=True)
