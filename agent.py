@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import os
 import time
+
 import streamlit as st
 from google import genai
 from google.genai import types
 
-from tools import get_stock_metrics, get_news, get_sentiment
+from tools import get_news, get_sentiment, get_stock_metrics
 
 
 @st.cache_resource
@@ -74,7 +75,7 @@ def _safe_generate(
         max_attempts = 3 if active_model == primary_model else 1
         for attempt in range(max_attempts):
             try:
-                kwargs: dict = dict(model=active_model, contents=prompt)
+                kwargs: dict = {"model": active_model, "contents": prompt}
                 if config:
                     kwargs["config"] = config
 
@@ -91,7 +92,7 @@ def _safe_generate(
                 if attempt < max_attempts - 1:
                     time.sleep(2 ** attempt)
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — resilient API retry boundary
                 last_error = str(e)
                 print(f"[agent] API error ({active_model}) on attempt {attempt + 1}: {e}")
                 if attempt < max_attempts - 1:
@@ -229,7 +230,7 @@ def _extract_correlation_summary(correlation_matrix) -> dict:
             for r in correlation_matrix.index
         }
     elif isinstance(correlation_matrix, dict) and correlation_matrix:
-        tickers = [str(k) for k in correlation_matrix.keys()]
+        tickers = [str(k) for k in correlation_matrix]
         raw_matrix = {
             str(r): {str(c): round(float(v), 4) for c, v in cols.items()}
             for r, cols in correlation_matrix.items()

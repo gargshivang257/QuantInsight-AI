@@ -1,7 +1,5 @@
-import os
 import xml.etree.ElementTree as ET
 
-import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -41,7 +39,7 @@ def get_stock_metrics(ticker: str) -> dict:
             "ma50":  ma50,
         }
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — resilient yfinance fetch boundary
         return {"error": str(e)}
 
 
@@ -51,7 +49,7 @@ def get_stock_history(ticker: str, period: str = "3mo") -> pd.DataFrame:
     try:
         stock = yf.Ticker(ticker)
         return stock.history(period=period)
-    except Exception:
+    except Exception:  # noqa: BLE001 — resilient yfinance fetch boundary
         return pd.DataFrame()
 
 
@@ -70,7 +68,7 @@ def get_sentiment(text: str) -> dict:
 
         return {"sentiment": label, "score": round(polarity, 2)}
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — resilient TextBlob boundary
         return {"error": str(e)}
 
 
@@ -187,7 +185,7 @@ def _fetch_rss_news(ticker: str, limit: int = 5) -> list[dict[str, str]]:
             items = _parse_rss_xml(resp.content, limit=limit, default_publisher=default_pub)
             if items:
                 return items
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — resilient RSS fallback boundary
             print(f"[_fetch_rss_news] Error for {ticker} ({default_pub}): {e}")
 
     return []
@@ -201,7 +199,7 @@ def get_news_items(ticker: str, limit: int = 5) -> list[dict[str, str]]:
         items = _parse_yfinance_news(raw, limit=limit)
         if items:
             return items
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — resilient news fetch boundary
         print(f"[get_news_items] yfinance error for {ticker}: {e}")
 
     return _fetch_rss_news(ticker, limit=limit)
