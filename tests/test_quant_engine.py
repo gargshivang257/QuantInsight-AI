@@ -108,7 +108,10 @@ def test_portfolio_metrics_sharpe_sortino_drawdown_beta_var():
     expected_cagr = float(((1.0 + port_rets).prod()) ** (252 / 65) - 1.0)
     assert pytest.approx(metrics["annualized_return"], rel=1e-6) == expected_cagr
 
-    expected_sharpe = (expected_cagr - 0.04) / expected_vol
+    expected_arith = float(port_rets.mean() * TRADING_DAYS_PER_YEAR)
+    assert pytest.approx(metrics["arithmetic_annualized_return"], rel=1e-6) == expected_arith
+
+    expected_sharpe = (expected_arith - 0.04) / expected_vol
     assert pytest.approx(metrics["sharpe_ratio"], rel=1e-6) == expected_sharpe
 
     daily_rf = 0.04 / TRADING_DAYS_PER_YEAR
@@ -320,3 +323,74 @@ def test_run_stress_tests_covered_and_uncovered_windows():
     # Uncovered recent window should return empty list
     recent_df = _make_synthetic_multi_asset_returns(n_days=60, seed=3)
     assert run_stress_tests(recent_df, [0.5, 0.3, 0.2], [0.2, 0.5, 0.3]) == []
+
+
+def test_compute_returns_normalizes_timestamps_and_filters_non_positive_prices():
+    base = pd.date_range("2026-01-01", periods=5, freq="B")
+    idx_with_times = base.tz_localize("US/Eastern") + pd.Timedelta(hours=16)
+    prices = pd.DataFrame(
+        {
+            "A": [100.0, 0.0, 110.0, -5.0, 121.0],
+            "B": [200.0, 205.0, 210.0, 215.0, 220.5],
+        },
+        index=idx_with_times,
+    )
+    ret = compute_returns(prices)
+    assert ret.index.tz is None
+    assert (ret.index == ret.index.normalize()).all()
+    assert len(ret) == 2
+    assert np.isfinite(ret.to_numpy()).all()
+    assert pytest.approx(ret["A"].iloc[0], rel=1e-6) == 0.10
+    assert pytest.approx(ret["A"].iloc[1], rel=1e-6) == 0.10
+
+
+def test_wipeout_cagr_returns_minus_one():
+    dates = _make_dates(4)
+    rets = pd.DataFrame({"ASSET": [0.10, -0.20, -1.0, 0.50]}, index=dates)
+    metrics = compute_portfolio_metrics(rets, weights=[1.0])
+    assert metrics["annualized_return"] == pytest.approx(-1.0)
+    assert metrics["cumulative_returns"].iloc[-1] == pytest.approx(-1.0)
+    assert np.isfinite(metrics["max_drawdown"])
+
+
+def test_benchmark_holiday_compounding_preserves_native_moves():
+    # 5 business days: portfolio (e.g. India) is closed on day 2; benchmark (SPY) rallies +10% on day 2
+    all_dates = pd.date_range("2026-01-05", periods=5, freq="B")
+    port_dates = all_dates[[0, 1, 3, 4]]
+    port_rets = pd.DataFrame({"INFY.NS": [0.01, 0.01, 0.01, 0.01]}, index=port_dates)
+    bench_rets = pd.Series([0.0, 0.0, 0.10, 0.0, 0.0], index=all_dates)
+
+    metrics = compute_portfolio_metrics(port_rets, weights=[1.0], benchmark_returns=bench_rets)
+    bench_cum = metrics["benchmark_cumulative_returns"]
+    assert list(bench_cum.index) == list(port_dates)
+    # Day 3 onward must include the +10% holiday move from day 2!
+    assert bench_cum.loc[all_dates[3]] == pytest.approx(0.10, rel=1e-9)
+    assert bench_cum.loc[all_dates[4]] == pytest.approx(0.10, rel=1e-9)
+
+
+def test_sharpe_consistency_across_metrics_optimizer_and_tearsheet():
+    from report_generator import generate_tearsheet_markdown
+
+    returns_df = _make_synthetic_multi_asset_returns(n_days=180, seed=42)
+    opt = optimize_portfolio(returns_df, risk_free_rate=0.04, use_ledoit_wolf=False)
+    max_w = opt["max_sharpe"]["weights"]
+    metrics = compute_portfolio_metrics(returns_df, max_w, risk_free_rate=0.04)
+
+    assert metrics["sharpe_ratio"] == pytest.approx(opt["max_sharpe"]["sharpe"], rel=1e-9)
+    assert metrics["arithmetic_annualized_return"] == pytest.approx(opt["max_sharpe"]["return"], rel=1e-9)
+    assert metrics["annualized_return"] == pytest.approx(opt["max_sharpe"]["cagr"], rel=1e-9)
+    assert metrics["annualized_vol"] == pytest.approx(opt["max_sharpe"]["volatility"], rel=1e-9)
+
+    md = generate_tearsheet_markdown(
+        portfolio_metrics=metrics,
+        tickers=list(returns_df.columns),
+        weights=max_w,
+        risk_free_rate=0.04,
+        optimization_results=opt,
+    )
+    sharpe_str = f"{metrics['sharpe_ratio']:.2f}"
+    cagr_str = f"{metrics['annualized_return'] * 100:+.2f}%"
+    arith_str = f"{metrics['arithmetic_annualized_return'] * 100:+.2f}%"
+    assert f"| Current Portfolio | {arith_str} | {cagr_str} |" in md
+    assert f"| Max Sharpe | {arith_str} | {cagr_str} |" in md
+    assert sharpe_str in md

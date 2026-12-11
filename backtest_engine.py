@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 
@@ -8,8 +10,29 @@ DEFAULT_INITIAL_CAPITAL = 10_000.0
 DEFAULT_RF_RATE = 0.04
 
 
+def _normalize_timestamp_index(obj: pd.Series | pd.DataFrame) -> pd.Series | pd.DataFrame:
+    """Strip timezones, normalize timestamps to midnight, sort, and deduplicate."""
+    out = obj.copy()
+    if isinstance(out.index, pd.DatetimeIndex):
+        idx = out.index
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        out.index = idx.normalize()
+    elif len(out.index) > 0 and not pd.api.types.is_numeric_dtype(out.index):
+        parsed = pd.to_datetime(out.index, errors="coerce")
+        if isinstance(parsed, pd.DatetimeIndex):
+            if parsed.tz is not None:
+                parsed = parsed.tz_localize(None)
+            out.index = parsed.normalize()
+            out = out.loc[pd.notna(out.index)]
+    out = out.sort_index()
+    if out.index.has_duplicates:
+        out = out[~out.index.duplicated(keep="last")]
+    return out
+
+
 def _extract_close_series(prices: pd.Series | pd.DataFrame) -> pd.Series:
-    """Extract a clean, sorted, tz-naive Close price Series from Series or OHLCV DataFrame."""
+    """Extract a clean, sorted, normalized, tz-naive positive Close price Series."""
     if isinstance(prices, pd.DataFrame):
         if prices.empty:
             return pd.Series(dtype=float)
@@ -30,10 +53,9 @@ def _extract_close_series(prices: pd.Series | pd.DataFrame) -> pd.Series:
     else:
         raise TypeError("prices must be a pandas Series or DataFrame.")
 
-    out = close.astype(float).dropna().copy()
-    if isinstance(out.index, pd.DatetimeIndex) and out.index.tz is not None:
-        out.index = out.index.tz_localize(None)
-    return out.sort_index()
+    out = pd.to_numeric(close, errors="coerce").dropna().astype(float).copy()
+    out = out[np.isfinite(out) & (out > 0.0)]
+    return _normalize_timestamp_index(out)
 
 
 def compute_rsi_wilder(close: pd.Series, period: int = 14) -> pd.Series:
@@ -108,12 +130,16 @@ def _compute_metrics(
     final_equity = float(equity.iloc[-1]) if not equity.empty else initial_capital
     total_return_pct = (final_equity / initial_capital - 1.0) * 100.0
 
-    if n_return_days > 0 and final_equity > 0:
-        cagr = (final_equity / initial_capital) ** (TRADING_DAYS_PER_YEAR / n_return_days) - 1.0
+    if n_return_days > 0:
+        if final_equity > 0:
+            cagr = (final_equity / initial_capital) ** (TRADING_DAYS_PER_YEAR / n_return_days) - 1.0
+        else:
+            cagr = -1.0
     else:
         cagr = 0.0
 
     active_rets = daily_returns.iloc[1:] if len(daily_returns) > 1 else pd.Series(dtype=float)
+    active_rets = active_rets[np.isfinite(active_rets)]
     if len(active_rets) > 1:
         ann_vol = float(active_rets.std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR))
     else:
@@ -197,13 +223,11 @@ def _align_stress_series(
     regime_stress_prob: pd.Series,
     target_index: pd.Index,
 ) -> pd.Series:
-    """Align causal stress probability series to close index with tz-naive timestamps."""
+    """Align causal stress probability series to close index with normalized tz-naive timestamps."""
     if not isinstance(regime_stress_prob, pd.Series):
         raise TypeError("regime_stress_prob must be a pandas Series or None.")
     stress = pd.to_numeric(regime_stress_prob, errors="coerce").astype(float).copy()
-    if isinstance(stress.index, pd.DatetimeIndex) and stress.index.tz is not None:
-        stress.index = stress.index.tz_localize(None)
-    stress = stress.sort_index()
+    stress = _normalize_timestamp_index(stress)
     return stress.reindex(target_index)
 
 
@@ -218,9 +242,10 @@ def _compute_backtest_leg(
     """Compute equity curve, trade log, and metrics for a given shifted position series."""
     turnover = position.diff().abs().fillna(position.abs())
     strategy_net_returns = (position * daily_returns) - (turnover * cost_rate)
+    strategy_net_returns = strategy_net_returns.replace([np.inf, -np.inf], np.nan).fillna(0.0)
     strategy_net_returns.iloc[0] = 0.0
 
-    equity = initial_capital * (1.0 + strategy_net_returns).cumprod()
+    equity = initial_capital * (1.0 + strategy_net_returns).clip(lower=0.0).cumprod()
     trade_log = _extract_trade_log(close, position, cost_rate)
     num_trades = len(trade_log)
     win_rate_pct = (
@@ -339,7 +364,7 @@ def run_strategy_backtest(
 
     # Strict anti-lookahead rule: today's signal executes on tomorrow's return
     unfiltered_position = signal.shift(1).fillna(0.0)
-    daily_returns = close.pct_change().fillna(0.0)
+    daily_returns = close.pct_change().replace([np.inf, -np.inf], np.nan).fillna(0.0)
     daily_returns.iloc[0] = 0.0
     cost_rate = transaction_cost_bps / 10_000.0
 
@@ -354,6 +379,13 @@ def run_strategy_backtest(
 
     if regime_stress_prob is not None:
         aligned_stress = _align_stress_series(regime_stress_prob, close.index)
+        if aligned_stress.notna().sum() == 0:
+            stress_warn = (
+                "Regime stress series had zero overlapping non-null dates with price history; "
+                "regime filter remained inactive."
+            )
+            warnings.warn(stress_warn, UserWarning, stacklevel=2)
+            warning = f"{warning} {stress_warn}".strip() if warning else stress_warn
         lagged_stress = aligned_stress.shift(1).fillna(0.0)
         position = unfiltered_position.where(lagged_stress <= stress_threshold, 0.0)
         strategy_equity, trade_log, strategy_metrics = _compute_backtest_leg(

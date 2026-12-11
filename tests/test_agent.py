@@ -196,3 +196,97 @@ def test_empty_portfolio_metrics_degrades_gracefully():
     assert result["fallback"] is True
     assert "Insufficient" in result["executive_summary"]
     assert isinstance(result["key_risks"], list)
+
+
+def test_missing_api_key_falls_back_immediately_without_mocking_get_client(monkeypatch):
+    from streamlit.errors import StreamlitSecretNotFoundError
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    agent._get_client.clear()
+
+    def _raise_missing_secrets(*_args, **_kwargs):
+        raise StreamlitSecretNotFoundError("No secrets file")
+
+    monkeypatch.setattr(agent.st, "secrets", SimpleNamespace(get=_raise_missing_secrets))
+
+    sleep_calls = []
+    monkeypatch.setattr(agent.time, "sleep", lambda s: sleep_calls.append(s))
+
+    raw = agent._safe_generate("test prompt")
+    assert isinstance(raw, dict) and "error" in raw
+    assert sleep_calls == []
+
+    port_res = agent.run_portfolio_analysis(
+        _sample_portfolio_metrics(),
+        correlation_matrix=_sample_corr_df(),
+        ticker_data=_sample_ticker_data(),
+        benchmark="QQQ",
+    )
+    assert port_res["fallback"] is True
+    assert "Beta vs QQQ" in port_res["executive_summary"]
+    assert sleep_calls == []
+
+    stock_res = agent.run_quant_agent(
+        "AAPL",
+        stock_data={"price": 210.5, "rsi": 54.2, "ma50": 202.0},
+    )
+    assert stock_res["fallback"] is True
+    assert stock_res["verdict"] in {"BUY", "HOLD", "SELL"}
+    assert sleep_calls == []
+    agent._get_client.clear()
+
+
+def test_non_retryable_http_errors_short_circuit_and_none_text_safe(monkeypatch):
+    sleep_calls = []
+    monkeypatch.setattr(agent.time, "sleep", lambda s: sleep_calls.append(s))
+
+    for status_code in (400, 401, 403, 404):
+        err = RuntimeError(f"HTTP {status_code} error")
+        err.code = status_code
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = err
+        monkeypatch.setattr(agent, "_get_client", lambda mc=mock_client: mc)
+
+        res = agent._safe_generate("test")
+        assert "error" in res
+        assert mock_client.models.generate_content.call_count == 1
+        assert sleep_calls == []
+
+    # response.text is None must not raise AttributeError
+    mock_none_client = MagicMock()
+    mock_none_client.models.generate_content.return_value = SimpleNamespace(text=None)
+    monkeypatch.setattr(agent, "_get_client", lambda: mock_none_client)
+    res_none = agent._safe_generate("test")
+    assert isinstance(res_none, dict) and "error" in res_none
+
+
+def test_dynamic_benchmark_label_and_none_rsi_ma50_handling(monkeypatch):
+    monkeypatch.setattr(agent, "_get_client", MagicMock(side_effect=ValueError("no key")))
+    sparse_tickers = {
+        "RELIANCE.NS": {"price": 2500.0, "rsi": None, "ma50": None, "risk_score": 50, "verdict": "HOLD"},
+        "TCS.NS": {"price": 3800.0, "rsi": float("nan"), "ma50": 3700.0, "risk_score": 40, "verdict": "BUY"},
+    }
+    metrics = {
+        **_sample_portfolio_metrics(),
+        "effective_weights": {"RELIANCE.NS": 0.6, "TCS.NS": 0.4},
+    }
+    payload = agent._build_portfolio_payload(
+        metrics,
+        ticker_data=sparse_tickers,
+        benchmark="^NSEI",
+    )
+    assert payload["portfolio_metrics"]["benchmark"] == "^NSEI"
+    assert payload["per_ticker"]["RELIANCE.NS"]["rsi_14"] is None
+    assert payload["per_ticker"]["RELIANCE.NS"]["ma50"] is None
+    assert payload["per_ticker"]["TCS.NS"]["rsi_14"] is None
+
+    res = agent.run_portfolio_analysis(metrics, ticker_data=sparse_tickers, benchmark="^NSEI")
+    assert res["fallback"] is True
+    assert "Beta vs ^NSEI" in res["executive_summary"]
+    assert "Beta vs SPY" not in res["executive_summary"]
+    assert "Beta vs ^NSEI" in " ".join(res["key_risks"])
+    assert "MA50 N/A" in res["ticker_commentary"]["RELIANCE.NS"]
+    assert "below MA50" not in res["ticker_commentary"]["RELIANCE.NS"]
+    assert "RSI N/A" in res["ticker_commentary"]["RELIANCE.NS"]
+    assert "RSI N/A" in res["ticker_commentary"]["TCS.NS"]
+    assert "above MA50" in res["ticker_commentary"]["TCS.NS"]
