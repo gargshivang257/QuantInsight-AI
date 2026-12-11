@@ -8,7 +8,9 @@ from backtest_engine import run_backtest, run_strategy_backtest
 from ml_engine import (
     ORDERED_REGIME_LABELS,
     build_regime_features,
+    compute_ewma_volatility,
     fit_hmm_regimes,
+    forecast_volatility_mlp,
 )
 
 
@@ -155,3 +157,121 @@ def test_end_to_end_hmm_filter_reduces_drawdown_on_synthetic_regimes():
     assert bt["regime_filter_active"] is True
     assert bt["drawdown_reduction_pct"] > 0.0
     assert abs(bt["filtered_max_drawdown"]) < abs(bt["unfiltered_max_drawdown"])
+
+
+def test_ewma_volatility_causality_and_validation():
+    prices = _make_regime_switching_prices(seed=42)
+    ewma_orig = compute_ewma_volatility(prices, lam=0.94)
+
+    assert ewma_orig.name == "ewma_vol"
+    assert len(ewma_orig) == len(prices) - 1
+    assert np.isfinite(ewma_orig).all()
+    assert (ewma_orig > 0.0).all()
+
+    # Future price perturbation after cutoff T must not affect EWMA at or before T
+    cutoff_pos = 300
+    cutoff_date = prices.index[cutoff_pos]
+    prices_perturbed = prices.copy()
+    prices_perturbed.iloc[cutoff_pos + 1 :] = prices_perturbed.iloc[cutoff_pos + 1 :] * 2.5
+
+    ewma_pert = compute_ewma_volatility(prices_perturbed, lam=0.94)
+    pd.testing.assert_series_equal(
+        ewma_orig.loc[:cutoff_date],
+        ewma_pert.loc[:cutoff_date],
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    # Prefix truncation invariance
+    ewma_trunc = compute_ewma_volatility(prices.iloc[: cutoff_pos + 1], lam=0.94)
+    pd.testing.assert_series_equal(
+        ewma_orig.loc[:cutoff_date],
+        ewma_trunc.loc[:cutoff_date],
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    with pytest.raises(ValueError, match="lam"):
+        compute_ewma_volatility(prices, lam=1.0)
+    with pytest.raises(ValueError, match="lam"):
+        compute_ewma_volatility(prices, lam=0.0)
+
+
+def test_forecast_volatility_mlp_schema_and_finite_positive_outputs():
+    prices = _make_regime_switching_prices(seed=42)
+    res = forecast_volatility_mlp(prices, horizon=5, train_fraction=0.75, ewma_lambda=0.94, seed=42)
+
+    expected_keys = {
+        "predictions",
+        "metrics",
+        "metrics_table",
+        "mlp_vs_ewma_rmse_delta",
+        "latest_forecast",
+        "train_observations",
+        "test_observations",
+        "horizon_days",
+        "ewma_lambda",
+        "mlp_only_pipeline",
+        "hmm_mlp_pipeline",
+    }
+    assert expected_keys.issubset(res.keys())
+
+    preds = res["predictions"]
+    assert list(preds.columns) == ["realized_vol", "ewma_pred", "mlp_only_pred", "hmm_mlp_pred"]
+    assert len(preds) == res["test_observations"]
+    assert res["train_observations"] > res["test_observations"] > 0
+    assert np.isfinite(preds.to_numpy()).all()
+    assert (preds.to_numpy() > 0.0).all()
+
+    for model_key in ("ewma", "mlp_only", "hmm_mlp"):
+        assert model_key in res["metrics"]
+        assert np.isfinite(res["metrics"][model_key]["rmse"])
+        assert np.isfinite(res["metrics"][model_key]["mae"])
+        assert res["metrics"][model_key]["rmse"] >= 0.0
+        assert res["metrics"][model_key]["mae"] >= 0.0
+
+    assert list(res["metrics_table"].columns) == ["model", "rmse", "mae"]
+    assert len(res["metrics_table"]) == 3
+    assert res["mlp_vs_ewma_rmse_delta"] == pytest.approx(
+        res["metrics"]["hmm_mlp"]["rmse"] - res["metrics"]["ewma"]["rmse"],
+        abs=1e-12,
+    )
+
+    latest = res["latest_forecast"]
+    assert latest["date"] == prices.index[-1]
+    for key in ("ewma", "mlp_only", "hmm_mlp"):
+        assert np.isfinite(latest[key])
+        assert latest[key] > 0.0
+
+
+def test_forecast_volatility_mlp_chronological_split_and_zero_scaler_leakage():
+    prices = _make_regime_switching_prices(seed=42)
+    res_orig = forecast_volatility_mlp(prices, horizon=5, train_fraction=0.75, seed=42)
+
+    # Perturb prices strictly inside the final 20% test tail (far after training + purge boundary)
+    test_start_date = res_orig["predictions"].index[0]
+    tail_cutoff = int(len(prices) * 0.85)
+    assert prices.index[tail_cutoff] > test_start_date
+
+    prices_tail_shock = prices.copy()
+    prices_tail_shock.iloc[tail_cutoff:] = prices_tail_shock.iloc[tail_cutoff:] * 3.0
+    res_shock = forecast_volatility_mlp(prices_tail_shock, horizon=5, train_fraction=0.75, seed=42)
+
+    # StandardScaler parameters and MLP weights fit strictly on train must be invariant to test tail shocks
+    orig_scaler = res_orig["hmm_mlp_pipeline"].named_steps["scaler"]
+    shock_scaler = res_shock["hmm_mlp_pipeline"].named_steps["scaler"]
+    assert np.allclose(orig_scaler.mean_, shock_scaler.mean_, atol=1e-12, rtol=1e-12)
+    assert np.allclose(orig_scaler.scale_, shock_scaler.scale_, atol=1e-12, rtol=1e-12)
+
+    # Test predictions prior to tail_cutoff must remain identical as well
+    pre_shock_date = prices.index[tail_cutoff - 10]
+    pd.testing.assert_frame_equal(
+        res_orig["predictions"].loc[:pre_shock_date],
+        res_shock["predictions"].loc[:pre_shock_date],
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    # Short series must raise ValueError cleanly
+    with pytest.raises(ValueError, match="observations"):
+        forecast_volatility_mlp(prices.iloc[:40])

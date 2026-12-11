@@ -102,10 +102,19 @@ def _safe_generate(
 
 
 
+def _to_float(val: object, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _heuristic_result(stock_data: dict) -> dict:
-    rsi   = stock_data.get("rsi",   50.0)
-    price = stock_data.get("price",  0.0)
-    ma    = stock_data.get("ma50",   0.0)
+    rsi = _to_float(stock_data.get("rsi"), 50.0)
+    price = _to_float(stock_data.get("price"), 0.0)
+    ma = _to_float(stock_data.get("ma50"), 0.0)
 
     risk = 50
     if rsi > 70:
@@ -134,9 +143,9 @@ def _heuristic_result(stock_data: dict) -> dict:
 
 
 def _compute_base_risk(stock_data: dict) -> int:
-    rsi   = stock_data.get("rsi",   50.0)
-    price = stock_data.get("price",  0.0)
-    ma    = stock_data.get("ma50",   0.0)
+    rsi = _to_float(stock_data.get("rsi"), 50.0)
+    price = _to_float(stock_data.get("price"), 0.0)
+    ma = _to_float(stock_data.get("ma50"), 0.0)
 
     risk = 50
     if rsi > 70:
@@ -167,6 +176,10 @@ def run_quant_agent(ticker: str, stock_data: dict | None = None) -> dict:
     news_content  = get_news(ticker) or f"{ticker} has mixed market sentiment."
     sentiment_data = get_sentiment(news_content)
 
+    price_val = _to_float(stock_data.get("price"), 0.0)
+    rsi_val = _to_float(stock_data.get("rsi"), 50.0)
+    ma50_val = _to_float(stock_data.get("ma50"), 0.0)
+
     prompt = f"""
 You are a Senior Quantitative Financial Analyst. Analyze the stock below and
 return ONLY valid JSON — no markdown, no extra text.
@@ -174,9 +187,9 @@ return ONLY valid JSON — no markdown, no extra text.
 STOCK DATA:
 {{
   "ticker":        "{ticker}",
-  "price":         {stock_data["price"]},
-  "rsi_14":        {stock_data["rsi"]},
-  "ma50":          {stock_data["ma50"]},
+  "price":         {price_val},
+  "rsi_14":        {rsi_val},
+  "ma50":          {ma50_val},
   "news_sentiment": {json.dumps(sentiment_data)},
   "base_risk_score": {base_risk}
 }}
@@ -203,9 +216,23 @@ Return this exact JSON schema:
 
     if isinstance(result, dict) and "error" not in result:
         try:
-            result["risk_score"] = max(0, min(100, int(result["risk_score"])))
-            if result.get("verdict") not in {"BUY", "HOLD", "SELL"}:
-                result["verdict"] = "HOLD"
+            raw_score = result["risk_score"]
+            if isinstance(raw_score, bool):
+                raise TypeError("risk_score cannot be boolean")
+            result["risk_score"] = max(0, min(100, round(float(raw_score))))
+            verdict = str(result.get("verdict") or "").strip().upper()
+            result["verdict"] = verdict if verdict in {"BUY", "HOLD", "SELL"} else "HOLD"
+            fallback_reasoning = _heuristic_result(stock_data)["reasoning"]
+            raw_reasoning = result.get("reasoning")
+            if isinstance(raw_reasoning, dict):
+                clean_reasoning = {
+                    k: (str(raw_reasoning.get(k)).strip() if raw_reasoning.get(k) is not None else "")
+                    or fallback_reasoning[k]
+                    for k in ("rsi_insight", "trend_insight", "sentiment_insight")
+                }
+            else:
+                clean_reasoning = fallback_reasoning
+            result["reasoning"] = clean_reasoning
             result.setdefault("fallback", False)
             return result
         except (KeyError, TypeError, ValueError):
@@ -267,14 +294,14 @@ def _build_portfolio_payload(
     beta_val = portfolio_metrics.get("beta")
 
     metrics_block = {
-        "sharpe_ratio": round(float(portfolio_metrics.get("sharpe_ratio", 0.0)), 2),
-        "sortino_ratio": round(float(portfolio_metrics.get("sortino_ratio", 0.0)), 2),
-        "max_drawdown_pct": round(float(portfolio_metrics.get("max_drawdown", 0.0)) * 100.0, 2),
-        "beta_vs_spy": round(float(beta_val), 2) if beta_val is not None else None,
-        "var_95_pct": round(float(portfolio_metrics.get("var_95", 0.0)) * 100.0, 2),
-        "annualized_return_pct": round(float(portfolio_metrics.get("annualized_return", 0.0)) * 100.0, 2),
-        "annualized_vol_pct": round(float(portfolio_metrics.get("annualized_vol", 0.0)) * 100.0, 2),
-        "trading_days": int(portfolio_metrics.get("trading_days", 0)),
+        "sharpe_ratio": round(_to_float(portfolio_metrics.get("sharpe_ratio"), 0.0), 2),
+        "sortino_ratio": round(_to_float(portfolio_metrics.get("sortino_ratio"), 0.0), 2),
+        "max_drawdown_pct": round(_to_float(portfolio_metrics.get("max_drawdown"), 0.0) * 100.0, 2),
+        "beta_vs_spy": round(_to_float(beta_val, 0.0), 2) if beta_val is not None else None,
+        "var_95_pct": round(_to_float(portfolio_metrics.get("var_95"), 0.0) * 100.0, 2),
+        "annualized_return_pct": round(_to_float(portfolio_metrics.get("annualized_return"), 0.0) * 100.0, 2),
+        "annualized_vol_pct": round(_to_float(portfolio_metrics.get("annualized_vol"), 0.0) * 100.0, 2),
+        "trading_days": int(_to_float(portfolio_metrics.get("trading_days"), 0.0)),
         "short_history": bool(portfolio_metrics.get("short_history", False)),
     }
 
@@ -394,19 +421,24 @@ def _validate_portfolio_response(result: dict, payload: dict) -> dict | None:
 
     fallback_data = _portfolio_fallback(payload)
 
-    verdict = str(result.get("portfolio_verdict", "")).strip().upper()
+    verdict = str(result.get("portfolio_verdict") or "").strip().upper()
     if verdict not in _PORTFOLIO_VERDICTS:
         verdict = fallback_data["portfolio_verdict"]
 
-    exec_summary = str(result.get("executive_summary", "")).strip() or fallback_data["executive_summary"]
+    raw_exec = result.get("executive_summary")
+    exec_summary = (
+        (str(raw_exec).strip() if raw_exec is not None else "")
+        or fallback_data["executive_summary"]
+    )
+    raw_div = result.get("diversification_assessment")
     div_assess = (
-        str(result.get("diversification_assessment", "")).strip()
+        (str(raw_div).strip() if raw_div is not None else "")
         or fallback_data["diversification_assessment"]
     )
 
     raw_risks = result.get("key_risks")
     if isinstance(raw_risks, list):
-        key_risks = [str(r).strip() for r in raw_risks if str(r).strip()]
+        key_risks = [str(r).strip() for r in raw_risks if r is not None and str(r).strip()]
     elif isinstance(raw_risks, str) and raw_risks.strip():
         key_risks = [raw_risks.strip()]
     else:
@@ -420,12 +452,13 @@ def _validate_portfolio_response(result: dict, payload: dict) -> dict | None:
         commentary = {
             str(k).upper(): str(v).strip()
             for k, v in raw_commentary.items()
-            if str(v).strip()
+            if k is not None and v is not None and str(v).strip()
         }
     elif isinstance(raw_commentary, list):
         for item in raw_commentary:
             if isinstance(item, dict) and item.get("ticker"):
-                text = str(item.get("commentary") or item.get("role") or "").strip()
+                raw_text = item.get("commentary") or item.get("role")
+                text = str(raw_text).strip() if raw_text is not None else ""
                 if text:
                     commentary[str(item["ticker"]).upper()] = text
 
