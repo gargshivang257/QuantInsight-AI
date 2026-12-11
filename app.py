@@ -17,6 +17,7 @@ import streamlit as st
 
 from agent import run_portfolio_analysis, run_quant_agent
 from backtest_engine import run_strategy_backtest
+from ml_engine import REGIME_COLORS, fit_hmm_regimes
 from quant_engine import (
     BENCHMARK_OPTIONS,
     CALENDAR_DROP_WARNING_PCT,
@@ -84,6 +85,18 @@ st.markdown("""
     }
     </style>
     """, unsafe_allow_html=True)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_hmm_regimes(
+    ticker: str,
+    period: str,
+    vol_window: int,
+) -> dict | None:
+    hist = get_stock_history(ticker, period=period)
+    if hist.empty or "Close" not in hist.columns or len(hist) < 40:
+        return None
+    return fit_hmm_regimes(hist, vol_window=vol_window, seed=42)
 
 
 def _now_et() -> datetime:
@@ -379,13 +392,14 @@ if "results_df" in st.session_state:
 
     export_slot = st.container()
 
-    tab_market, tab_tech, tab_ai, tab_risk, tab_opt, tab_backtest = st.tabs(
+    tab_market, tab_tech, tab_ai, tab_risk, tab_opt, tab_regime, tab_backtest = st.tabs(
         [
             "📈 Market View",
             "📉 Technical Terminal",
             "🤖 AI Quant Reasoning",
             "📊 Portfolio Risk",
             "🧪 Portfolio Optimization & Risk Lab",
+            "🧠 Market Regime Lab (HMM)",
             "⏪ Strategy Backtest",
         ]
     )
@@ -1012,6 +1026,189 @@ if "results_df" in st.session_state:
                 else:
                     tel3.metric("Ledoit-Wolf OOS Vol Diff", "N/A (<10d)")
 
+    with tab_regime:
+        st.markdown("### 🧠 Market Regime Lab (Causal 3-State Gaussian HMM)")
+        st.caption(
+            "Expanding walk-forward 3-state Gaussian HMM over daily log returns and rolling realized "
+            "volatility using causal forward-algorithm filtering (zero look-ahead bias)."
+        )
+
+        regime_tickers = df["Ticker"].tolist()
+        if not regime_tickers:
+            st.warning("No active tickers available for regime detection.")
+        else:
+            r_ctrl1, r_ctrl2, r_ctrl3 = st.columns([1, 1, 1.2])
+            with r_ctrl1:
+                hmm_ticker = st.selectbox(
+                    "Asset",
+                    options=regime_tickers,
+                    key="hmm_ticker",
+                )
+            with r_ctrl2:
+                hmm_horizon = st.selectbox(
+                    "HMM History Horizon",
+                    options=["1y", "2y", "5y"],
+                    index=1,
+                    key="hmm_horizon",
+                    help="Longer history improves walk-forward regime calibration across market cycles.",
+                )
+            with r_ctrl3:
+                hmm_vol_window = st.slider(
+                    "Realized Vol Window (days)",
+                    min_value=5,
+                    max_value=30,
+                    value=10,
+                    step=1,
+                    key="hmm_vol_window",
+                )
+
+            hmm_res = _cached_hmm_regimes(hmm_ticker, hmm_horizon, hmm_vol_window)
+            if hmm_res is None:
+                st.warning(
+                    f"Insufficient price history (need at least 40 trading days) for {hmm_ticker} ({hmm_horizon})."
+                )
+            else:
+                if hmm_res["warning"]:
+                    st.warning(hmm_res["warning"])
+
+                curr_reg = hmm_res["current_regime"]
+                val_m = hmm_res["validation_metrics"]
+                reg_df = hmm_res["regimes"]
+                reg_label = curr_reg["regime_label"]
+                badge_color = REGIME_COLORS.get(reg_label, "#00d4ff")
+
+                st.markdown(
+                    f"**Current Regime ({pd.Timestamp(curr_reg['date']).strftime('%Y-%m-%d')}):** "
+                    f"<span style='background:{badge_color}22; color:{badge_color}; "
+                    f"border:1px solid {badge_color}; padding:3px 12px; border-radius:6px; "
+                    f"font-weight:700;'>{reg_label}</span>",
+                    unsafe_allow_html=True,
+                )
+
+                rm1, rm2, rm3, rm4 = st.columns(4)
+                rm1.metric("Filtered Stress Prob", f"{curr_reg['p_stress'] * 100:.1f}%")
+                rm2.metric("Low-Vol / Normal Prob", f"{curr_reg['p_low_vol'] * 100:.1f}% / {curr_reg['p_normal'] * 100:.1f}%")
+                rm3.metric(
+                    "OOS Log-Likelihood",
+                    f"{val_m['oos_log_likelihood']:.1f}",
+                    delta=f"{val_m['oos_mean_log_likelihood']:.2f}/day",
+                )
+                rm4.metric(
+                    "Avg Regime Duration",
+                    f"{val_m['avg_regime_duration_days']:.1f} d",
+                    delta=f"Persistence {val_m['regime_persistence'] * 100:.1f}%",
+                )
+
+                # Interactive price chart with causal regime background bands
+                fig_reg = go.Figure()
+                fig_reg.add_trace(
+                    go.Scatter(
+                        x=reg_df.index,
+                        y=reg_df["close"],
+                        mode="lines",
+                        name=f"{hmm_ticker} Close",
+                        line={"color": "#ffffff", "width": 2.0},
+                    )
+                )
+
+                labels_arr = reg_df["regime_label"].to_numpy()
+                dates_idx = reg_df.index
+                if len(labels_arr) > 0:
+                    seg_start = 0
+                    for idx in range(1, len(labels_arr) + 1):
+                        if idx == len(labels_arr) or labels_arr[idx] != labels_arr[seg_start]:
+                            seg_label = str(labels_arr[seg_start])
+                            x0 = dates_idx[seg_start]
+                            x1 = dates_idx[min(idx, len(dates_idx) - 1)]
+                            fig_reg.add_vrect(
+                                x0=x0,
+                                x1=x1,
+                                fillcolor=REGIME_COLORS.get(seg_label, "#00d4ff"),
+                                opacity=0.18,
+                                layer="below",
+                                line_width=0,
+                            )
+                            seg_start = idx
+
+                # Legend swatches for regime bands
+                for r_name, r_color in REGIME_COLORS.items():
+                    fig_reg.add_trace(
+                        go.Scatter(
+                            x=[None],
+                            y=[None],
+                            mode="markers",
+                            marker={"size": 10, "color": r_color, "symbol": "square"},
+                            name=r_name,
+                        )
+                    )
+
+                fig_reg.update_layout(
+                    title=f"{hmm_ticker} Price & Causal HMM Market Regimes ({hmm_horizon})",
+                    template="plotly_dark",
+                    height=420,
+                    margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                    yaxis_title="Close Price ($)",
+                    yaxis_tickprefix="$",
+                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                )
+                st.plotly_chart(fig_reg, use_container_width=True)
+
+                col_rstats, col_tmat = st.columns(2)
+                with col_rstats:
+                    st.markdown("#### 📊 Regime Summary Table")
+                    stats_disp = hmm_res["regime_stats"][
+                        ["regime_label", "mean_return", "annualized_vol", "occupancy_pct", "days"]
+                    ].copy()
+                    stats_disp.columns = [
+                        "Regime",
+                        "Mean Return (Ann.)",
+                        "Ann. Volatility",
+                        "Occupancy %",
+                        "Days",
+                    ]
+                    stats_disp["Mean Return (Ann.)"] = stats_disp["Mean Return (Ann.)"] * 100.0
+                    stats_disp["Ann. Volatility"] = stats_disp["Ann. Volatility"] * 100.0
+                    styled_rstats = stats_disp.style.format(
+                        {
+                            "Mean Return (Ann.)": "{:+.2f}%",
+                            "Ann. Volatility": "{:.2f}%",
+                            "Occupancy %": "{:.1f}%",
+                            "Days": "{:d}",
+                        }
+                    )
+                    st.dataframe(styled_rstats, use_container_width=True, hide_index=True)
+
+                    with st.expander("📐 Walk-Forward Validation Summary", expanded=True):
+                        st.markdown(
+                            f"- **Initial Training Window:** {val_m['train_observations']} days "
+                            f"(expanding refits: {val_m['n_refits']})\n"
+                            f"- **Out-of-Sample Steps:** {val_m['oos_observations']} days\n"
+                            f"- **Total OOS Log-Likelihood:** `{val_m['oos_log_likelihood']:.2f}` "
+                            f"(mean `{val_m['oos_mean_log_likelihood']:.3f}`/day)\n"
+                            f"- **Regime Persistence / Stability:** `{val_m['regime_persistence'] * 100:.1f}%` "
+                            f"(mean transition diagonal `{val_m['mean_diagonal_transition']:.3f}`, "
+                            f"avg duration `{val_m['avg_regime_duration_days']:.1f}` days)"
+                        )
+
+                with col_tmat:
+                    st.markdown("#### 🔁 3×3 Transition Probability Heatmap")
+                    tmat_df = hmm_res["transition_matrix"]
+                    fig_tmat = px.imshow(
+                        tmat_df,
+                        text_auto=".2f",
+                        color_continuous_scale="Teal",
+                        zmin=0.0,
+                        zmax=1.0,
+                        labels={"x": "Next Regime", "y": "Current Regime", "color": "Prob"},
+                        title="HMM State Transition Matrix",
+                    )
+                    fig_tmat.update_layout(
+                        template="plotly_dark",
+                        height=340,
+                        margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                    )
+                    st.plotly_chart(fig_tmat, use_container_width=True)
+
     with tab_backtest:
         st.markdown("### ⏪ Strategy Backtesting Engine")
         st.caption(
@@ -1071,11 +1268,45 @@ if "results_df" in st.session_state:
                     st.error("Oversold threshold must be strictly less than Overbought threshold.")
                     param_valid = False
 
+            f_col1, f_col2 = st.columns([1.4, 1])
+            with f_col1:
+                use_regime_filter = st.checkbox(
+                    "Enable HMM Regime Filter (Go to Cash in Stress)",
+                    value=False,
+                    key="bt_enable_hmm_filter",
+                    help=(
+                        "Moves strategy position to cash (0%) on day t whenever the causal "
+                        "lagged (t-1) HMM High-Vol Stress probability exceeds the threshold."
+                    ),
+                )
+            with f_col2:
+                stress_thresh = st.slider(
+                    "Stress Probability Threshold",
+                    min_value=0.20,
+                    max_value=0.95,
+                    value=0.60,
+                    step=0.05,
+                    key="bt_stress_threshold",
+                    disabled=not use_regime_filter,
+                )
+
             if param_valid:
                 bt_hist = get_stock_history(bt_ticker, period=cached_tf)
                 if bt_hist.empty or "Close" not in bt_hist.columns:
                     st.warning(f"No historical price data available for {bt_ticker} ({cached_tf}).")
                 else:
+                    regime_stress_series = None
+                    if use_regime_filter:
+                        hmm_period = "2y" if cached_tf in ("1mo", "3mo", "6mo") else cached_tf
+                        hmm_bt_res = _cached_hmm_regimes(bt_ticker, hmm_period, 10)
+                        if hmm_bt_res is None:
+                            st.warning(
+                                f"Insufficient history to calibrate HMM regime filter for {bt_ticker}; "
+                                "running unfiltered backtest."
+                            )
+                        else:
+                            regime_stress_series = hmm_bt_res["regimes"]["p_stress"]
+
                     bt_res = run_strategy_backtest(
                         bt_hist,
                         strategy=bt_strategy,
@@ -1085,6 +1316,8 @@ if "results_df" in st.session_state:
                         oversold=float(rsi_os),
                         overbought=float(rsi_ob),
                         transaction_cost_bps=float(bt_cost_bps),
+                        regime_stress_prob=regime_stress_series,
+                        stress_threshold=float(stress_thresh),
                     )
 
                     if bt_res["warning"]:
@@ -1092,9 +1325,28 @@ if "results_df" in st.session_state:
 
                     s_m = bt_res["strategy_metrics"]
                     b_m = bt_res["buy_hold_metrics"]
+                    u_m = bt_res["unfiltered_metrics"]
 
                     st.markdown(f"**{bt_strategy} vs. Buy & Hold ({bt_ticker}, {cached_tf})**")
-                    st.caption("Strategy Performance")
+                    if bt_res["regime_filter_active"]:
+                        st.caption(
+                            f"HMM Regime Filter Comparison (Threshold: P(Stress) > {stress_thresh:.2f}, 1-day lagged)"
+                        )
+                        fc1, fc2, fc3, fc4 = st.columns(4)
+                        fc1.metric("Unfiltered Max DD", f"{bt_res['unfiltered_max_drawdown']:.2f}%")
+                        fc2.metric(
+                            "Filtered Max DD",
+                            f"{bt_res['filtered_max_drawdown']:.2f}%",
+                            delta=f"Reduction {bt_res['drawdown_reduction_pct']:+.1f}%",
+                        )
+                        fc3.metric("Unfiltered Sharpe", f"{u_m['sharpe_ratio']:.2f}")
+                        fc4.metric(
+                            "Filtered Sharpe",
+                            f"{s_m['sharpe_ratio']:.2f}",
+                            delta=f"{s_m['sharpe_ratio'] - u_m['sharpe_ratio']:+.2f}",
+                        )
+
+                    st.caption("Strategy Performance" + (" (Filtered)" if bt_res["regime_filter_active"] else ""))
                     s1, s2, s3, s4, s5, s6 = st.columns(6)
                     s1.metric("Total Return", f"{s_m['total_return_pct']:.2f}%", delta=f"{s_m['total_return_pct'] - b_m['total_return_pct']:+.2f}% vs B&H")
                     s2.metric("CAGR", f"{s_m['cagr_pct']:.2f}%")
@@ -1119,9 +1371,22 @@ if "results_df" in st.session_state:
                         x=strat_eq.index,
                         y=strat_eq.values,
                         mode="lines",
-                        name=f"{bt_strategy} ($)",
+                        name=(
+                            f"{bt_strategy} (HMM Filtered $)"
+                            if bt_res["regime_filter_active"]
+                            else f"{bt_strategy} ($)"
+                        ),
                         line={"color": "#00d4ff", "width": 2.2},
                     ))
+                    if bt_res["regime_filter_active"]:
+                        unfilt_eq = bt_res["unfiltered_equity"]
+                        fig_bt.add_trace(go.Scatter(
+                            x=unfilt_eq.index,
+                            y=unfilt_eq.values,
+                            mode="lines",
+                            name=f"{bt_strategy} (Unfiltered $)",
+                            line={"color": "#8b949e", "width": 1.8, "dash": "dash"},
+                        ))
                     fig_bt.add_trace(go.Scatter(
                         x=bh_eq.index,
                         y=bh_eq.values,

@@ -47,8 +47,9 @@ def test_run_benchmarks_offline_schema_and_placeholders(tmp_path):
     assert isinstance(data["placeholders"]["markowitz_solve_ms"], float)
     assert data["placeholders"]["markowitz_solve_ms"] >= 0.0
     assert isinstance(data["placeholders"]["ledoit_wolf_oos_vol_diff"], float)
+    assert isinstance(data["placeholders"]["hmm_drawdown_reduction_pct"], float)
+    assert data["placeholders"]["hmm_drawdown_reduction_pct"] > 0.0
     for future_key in (
-        "hmm_drawdown_reduction_pct",
         "mlp_vs_ewma_rmse_delta",
         "ai_grounding_pass_rate",
     ):
