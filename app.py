@@ -468,7 +468,7 @@ def style_plotly_chart(
             "font": {"family": "Inter, sans-serif", "color": "#F3F4F6", "size": 14},
             "x": 0.01,
             "xanchor": "left",
-            "y": 0.96,
+            "y": 0.97,
         }
     fig.update_layout(**layout_kwargs)
     fig.update_xaxes(
@@ -584,31 +584,66 @@ def _render_ticker_strip(tickers: list[str]) -> None:
     st.html(f"<div class='ticker-strip'>{''.join(pills)}</div>")
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+class _ModelCacheMiss(Exception):
+    """Internal signal so @st.cache_data skips caching None or error states."""
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_hmm_regimes_impl(
+    symbol: str,
+    period: str,
+    vol_window: int,
+) -> dict:
+    hist = get_stock_history(symbol, period=period)
+    if hist.empty or "Close" not in hist.columns or len(hist) < 40:
+        raise _ModelCacheMiss("Insufficient history for HMM")
+    return fit_hmm_regimes(hist, vol_window=vol_window, seed=42)
+
+
 def _cached_hmm_regimes(
     ticker: str,
     period: str,
     vol_window: int,
 ) -> dict | None:
-    hist = get_stock_history(ticker, period=period)
-    if hist.empty or "Close" not in hist.columns or len(hist) < 40:
+    symbol = (ticker or "").strip().upper()
+    if not symbol:
         return None
-    return fit_hmm_regimes(hist, vol_window=vol_window, seed=42)
+    try:
+        return _cached_hmm_regimes_impl(symbol, period, vol_window)
+    except (_ModelCacheMiss, ValueError):
+        return None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+_cached_hmm_regimes.clear = _cached_hmm_regimes_impl.clear  # type: ignore[attr-defined]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_vol_forecast_impl(
+    symbol: str,
+    period: str,
+    vol_window: int,
+) -> dict:
+    hist = get_stock_history(symbol, period=period)
+    if hist.empty or "Close" not in hist.columns or len(hist) < 90:
+        raise _ModelCacheMiss("Insufficient history for vol forecast")
+    return forecast_volatility_mlp(hist, vol_window=vol_window, seed=42)
+
+
 def _cached_vol_forecast(
     ticker: str,
     period: str,
     vol_window: int,
 ) -> dict | None:
-    hist = get_stock_history(ticker, period=period)
-    if hist.empty or "Close" not in hist.columns or len(hist) < 90:
+    symbol = (ticker or "").strip().upper()
+    if not symbol:
         return None
     try:
-        return forecast_volatility_mlp(hist, vol_window=vol_window, seed=42)
-    except ValueError:
+        return _cached_vol_forecast_impl(symbol, period, vol_window)
+    except (_ModelCacheMiss, ValueError):
         return None
+
+
+_cached_vol_forecast.clear = _cached_vol_forecast_impl.clear  # type: ignore[attr-defined]
 
 
 def _get_market_session(
@@ -646,11 +681,23 @@ def _apply_max_sharpe_weights(weights_map: dict[str, float]) -> None:
         st.session_state[f"weight_{ticker}"] = round(float(weight) * 100.0, 2)
 
 
+def _clear_analysis_state() -> None:
+    for key in (
+        "results_df",
+        "analysis_map",
+        "latency",
+        "analyzed_config",
+        "portfolio_analysis",
+        "portfolio_analysis_key",
+    ):
+        st.session_state.pop(key, None)
+
+
 def _apply_preset(preset_name: str) -> None:
     preset = PORTFOLIO_PRESETS.get(preset_name)
     if not preset:
         return
-    tickers = list(preset["tickers"])  # type: ignore[arg-type]
+    tickers = list(dict.fromkeys(str(t).strip().upper() for t in preset["tickers"]))  # type: ignore[attr-defined]
     weights = dict(preset["weights"])  # type: ignore[arg-type]
     benchmark = str(preset["benchmark"])
     st.session_state["tickers_input"] = ", ".join(tickers)
@@ -660,6 +707,7 @@ def _apply_preset(preset_name: str) -> None:
     )
     for t in tickers:
         st.session_state[f"weight_{t}"] = float(weights.get(t, round(100.0 / len(tickers), 2)))
+    _clear_analysis_state()
 
 
 def _on_benchmark_change() -> None:
@@ -670,6 +718,7 @@ def _on_benchmark_change() -> None:
 
 
 st.session_state.setdefault("tickers_input", "AAPL, TSLA, NVDA")
+st.session_state.setdefault("chart_horizon", "3mo")
 st.session_state.setdefault("selected_benchmark", "SPY")
 st.session_state.setdefault(
     "risk_free_rate_pct",
@@ -705,7 +754,7 @@ with st.sidebar:
     timeframe = st.select_slider(
         "Chart Horizon",
         options=["1mo", "3mo", "6mo", "1y"],
-        value="3mo",
+        key="chart_horizon",
     )
     selected_benchmark = st.selectbox(
         "Benchmark",
@@ -726,7 +775,7 @@ with st.sidebar:
     )
     risk_free_rate = float(risk_free_rate_pct) / 100.0
 
-    sidebar_tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
+    sidebar_tickers = list(dict.fromkeys(t.strip().upper() for t in tickers_input.split(",") if t.strip()))
     raw_weights: dict[str, float] = {}
     if sidebar_tickers:
         with st.expander("Portfolio Weights", expanded=True):
@@ -809,14 +858,14 @@ if analyze_btn:
         st.toast("Error: No tickers provided")
       
     else:
-        ticker_list = [t.strip().upper() for t in raw.split(",") if t.strip()]
+        ticker_list = list(dict.fromkeys(t.strip().upper() for t in raw.split(",") if t.strip()))
 
         progress_bar = st.progress(0)
         status_text  = st.empty()
 
         results      = []
         analysis_map = {}
-        t_start      = time.time()  
+        t_start      = time.time()
 
         for idx, ticker in enumerate(ticker_list):
             status_text.text(f"Fetching data: {ticker} …")
@@ -830,63 +879,69 @@ if analyze_btn:
 
             status_text.text(f"Running AI analysis: {ticker} …")
 
-         
             agent_result = run_quant_agent(ticker, stock_data=data)
             analysis_map[ticker] = agent_result
 
-          
             score = int(agent_result.get("risk_score", 50))
+            raw_price = data.get("price")
+            raw_rsi = data.get("rsi")
+            raw_ma50 = data.get("ma50")
 
             results.append({
                 "Ticker":     ticker,
-                "Price":      float(data.get("price", 0.0)),
-                "RSI":        float(data.get("rsi",   0.0)),
-                "MA50":       float(data.get("ma50",  0.0)),
+                "Price":      float(raw_price) if raw_price is not None else np.nan,
+                "RSI":        float(raw_rsi) if raw_rsi is not None else np.nan,
+                "MA50":       float(raw_ma50) if raw_ma50 is not None else np.nan,
                 "Risk Score": score,
                 "News":       get_news(ticker) or "",
             })
             progress_bar.progress((idx + 1) / len(ticker_list))
 
-        latency = time.time() - t_start   
+        latency = time.time() - t_start
 
         status_text.empty()
         progress_bar.empty()
 
         if not results:
             st.error("Could not resolve any valid tickers. Please check your input.")
-         
-            st.session_state.pop("results_df",    None)
-            st.session_state.pop("analysis_map",  None)
-            st.session_state.pop("latency",       None)
-            st.session_state.pop("timeframe",     None)
-            st.session_state.pop("portfolio_analysis", None)
-            st.session_state.pop("portfolio_analysis_key", None)
+            _clear_analysis_state()
         else:
             df = pd.DataFrame(results)
-          
-            st.session_state["results_df"]   = df
+
+            st.session_state["results_df"] = df
             st.session_state["analysis_map"] = analysis_map
-            st.session_state["latency"]      = latency
-            st.session_state["timeframe"]    = timeframe
+            st.session_state["latency"] = latency
+            st.session_state["analyzed_config"] = {
+                "tickers": list(ticker_list),
+                "weights": {t: float(raw_weights.get(t, 1.0)) for t in ticker_list},
+            }
             st.session_state.pop("portfolio_analysis", None)
             st.session_state.pop("portfolio_analysis_key", None)
+
+
+if "results_df" in st.session_state:
+    analyzed_cfg = st.session_state.get("analyzed_config") or {}
+    if analyzed_cfg.get("tickers") != sidebar_tickers:
+        _clear_analysis_state()
+        st.info("Portfolio tickers updated — click EXECUTE ANALYSIS to refresh results.")
 
 
 if "results_df" in st.session_state:
     df           = st.session_state["results_df"]
     analysis_map = st.session_state["analysis_map"]
     latency      = st.session_state.get("latency", 0.0)
-    cached_tf    = st.session_state.get("timeframe", timeframe)
+    cached_tf    = timeframe
 
-   
     st.markdown("### Portfolio Intelligence")
     m1, m2, m3, m4 = st.columns(4)
 
     avg_risk   = df["Risk Score"].mean()
     risk_color = "normal" if avg_risk < 60 else "inverse"
+    mean_rsi_val = df["RSI"].dropna().mean()
+    mean_rsi_str = f"{mean_rsi_val:.2f}" if pd.notna(mean_rsi_val) else "N/A"
 
     m1.metric("Coverage",        f"{len(df)} assets")
-    m2.metric("Mean RSI",        f"{df['RSI'].mean():.2f}", delta_color=risk_color)
+    m2.metric("Mean RSI",        mean_rsi_str, delta_color=risk_color)
     m3.metric("Aggregate Risk",  f"{avg_risk:.1f}%")
     m4.metric("Engine Latency",  f"{latency:.1f}s")
 
@@ -940,7 +995,11 @@ if "results_df" in st.session_state:
                             f"{CALENDAR_DROP_WARNING_PCT:.1f}%) do not overlap with portfolio days."
                         )
 
-            active_weights = {t: raw_weights.get(t, 1.0) for t in returns_df.columns}
+            snapshot_weights = (st.session_state.get("analyzed_config") or {}).get("weights") or {}
+            active_weights = {
+                t: raw_weights.get(t, snapshot_weights.get(t, 1.0))
+                for t in returns_df.columns
+            }
             if sum(active_weights.values()) <= 0:
                 active_weights = {t: 1.0 for t in returns_df.columns}
 
@@ -966,13 +1025,13 @@ if "results_df" in st.session_state:
 
     tab_market, tab_tech, tab_ai, tab_risk, tab_opt, tab_regime, tab_backtest = st.tabs(
         [
-            "Market View",
-            "Technical Terminal",
-            "AI Quant Reasoning",
-            "Portfolio Risk",
-            "Portfolio Optimization & Risk Lab",
-            "Market Regime Lab (HMM)",
-            "Strategy Backtest",
+            "Market",
+            "Charts",
+            "AI Analyst",
+            "Risk",
+            "Optimizer",
+            "Regimes",
+            "Backtest",
         ]
     )
 
@@ -983,15 +1042,16 @@ if "results_df" in st.session_state:
             st.markdown("**Active Asset Comparison**")
 
             display_df = df.drop(columns=["News"]).copy()
-            styled = display_df.style.format({
-                "RSI":        "{:.2f}",
-                "Risk Score": "{:.0f}",
-            })
+            styled = display_df.style.format(
+                {"RSI": "{:.2f}", "Risk Score": "{:.0f}"},
+                na_rep="N/A",
+            )
             for idx, row_ticker in display_df["Ticker"].items():
                 sym = _currency_symbol(str(row_ticker))
                 styled = styled.format(
                     {"Price": f"{sym}{{:,.2f}}", "MA50": f"{sym}{{:,.2f}}"},
                     subset=pd.IndexSlice[[idx], ["Price", "MA50"]],
+                    na_rep="N/A",
                 )
             st.dataframe(styled, use_container_width=True, hide_index=True)
 
@@ -1061,10 +1121,10 @@ if "results_df" in st.session_state:
                 fig.update_layout(
                     xaxis_rangeslider_visible=False,
                     height=440,
-                    margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                    margin={"t": 84, "b": 56, "l": 12, "r": 12},
                     yaxis_title=f"Price ({tech_sym})",
                     yaxis_tickprefix=tech_sym,
-                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
+                    legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0.5, "xanchor": "center"},
                 )
                 st.plotly_chart(fig, use_container_width=True)
 
@@ -1090,9 +1150,9 @@ if "results_df" in st.session_state:
                     t = row["Ticker"]
                     a_out = analysis_map.get(t, {})
                     ticker_payload[t] = {
-                        "price": row["Price"],
-                        "rsi": row["RSI"],
-                        "ma50": row["MA50"],
+                        "price": None if pd.isna(row["Price"]) else float(row["Price"]),
+                        "rsi": None if pd.isna(row["RSI"]) else float(row["RSI"]),
+                        "ma50": None if pd.isna(row["MA50"]) else float(row["MA50"]),
                         "risk_score": a_out.get("risk_score", row["Risk Score"]),
                         "verdict": a_out.get("verdict", "HOLD"),
                         "news": row["News"],
@@ -1102,6 +1162,7 @@ if "results_df" in st.session_state:
                         portfolio_metrics,
                         correlation_matrix=corr_df,
                         ticker_data=ticker_payload,
+                        benchmark=selected_benchmark,
                     )
                     st.session_state["portfolio_analysis_key"] = cache_sig
 
@@ -1227,10 +1288,11 @@ if "results_df" in st.session_state:
                     f"Trading Days: {metrics['trading_days']}"
                 )
 
-                k1, k2, k3, k4, k5 = st.columns(5)
+                k1, k2, k3 = st.columns(3)
                 k1.metric("Sharpe Ratio", f"{metrics['sharpe_ratio']:.2f}")
                 k2.metric("Sortino Ratio", f"{metrics['sortino_ratio']:.2f}")
                 k3.metric("Max Drawdown", f"{metrics['max_drawdown'] * 100:.2f}%")
+                k4, k5 = st.columns(2)
                 k4.metric(
                     f"Beta (vs {selected_benchmark})",
                     f"{metrics['beta']:.2f}" if metrics["beta"] is not None else "N/A",
@@ -1264,9 +1326,9 @@ if "results_df" in st.session_state:
                     )
                     fig_cum.update_layout(
                         height=380,
-                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                        margin={"t": 84, "b": 56, "l": 12, "r": 12},
                         yaxis_title="Return (%)",
-                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
+                        legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0.5, "xanchor": "center"},
                     )
                     st.plotly_chart(fig_cum, use_container_width=True)
 
@@ -1289,7 +1351,7 @@ if "results_df" in st.session_state:
                     )
                     fig_dd.update_layout(
                         height=380,
-                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                        margin={"t": 84, "b": 24, "l": 12, "r": 12},
                         yaxis_title="Drawdown (%)",
                     )
                     st.plotly_chart(fig_dd, use_container_width=True)
@@ -1450,10 +1512,10 @@ if "results_df" in st.session_state:
             )
             fig_ef.update_layout(
                 height=420,
-                margin={"t": 54, "b": 12, "l": 12, "r": 12},
+                margin={"t": 58, "b": 56, "l": 12, "r": 12},
                 xaxis_title="Annualized Volatility (%)",
                 yaxis_title="Expected Annualized Return (%)",
-                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
+                legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0.5, "xanchor": "center"},
             )
             st.plotly_chart(fig_ef, use_container_width=True)
 
@@ -1517,10 +1579,10 @@ if "results_df" in st.session_state:
             )
             fig_mc.update_layout(
                 height=380,
-                margin={"t": 54, "b": 12, "l": 12, "r": 12},
+                margin={"t": 58, "b": 56, "l": 12, "r": 12},
                 xaxis_title="Trading Days",
                 yaxis_title="Cumulative Return (%)",
-                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
+                legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0.5, "xanchor": "center"},
             )
             st.plotly_chart(fig_mc, use_container_width=True)
 
@@ -1763,10 +1825,10 @@ if "results_df" in st.session_state:
                 )
                 fig_reg.update_layout(
                     height=440,
-                    margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                    margin={"t": 84, "b": 56, "l": 12, "r": 12},
                     yaxis_title=f"Close Price ({sym})",
                     yaxis_tickprefix=sym,
-                    legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
+                    legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0.5, "xanchor": "center"},
                 )
                 st.plotly_chart(fig_reg, use_container_width=True)
 
@@ -1899,10 +1961,10 @@ if "results_df" in st.session_state:
                     )
                     fig_vol.update_layout(
                         height=400,
-                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                        margin={"t": 84, "b": 56, "l": 12, "r": 12},
                         yaxis_title="Annualized Volatility (%)",
                         yaxis_ticksuffix="%",
-                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
+                        legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0.5, "xanchor": "center"},
                     )
                     st.plotly_chart(fig_vol, use_container_width=True)
 
@@ -2010,9 +2072,17 @@ if "results_df" in st.session_state:
                 if bt_hist.empty or "Close" not in bt_hist.columns:
                     st.warning(f"No historical price data available for {bt_ticker} ({cached_tf}).")
                 else:
+                    if bt_strategy == "SMA Crossover" and slow_w >= len(bt_hist):
+                        st.warning(
+                            f"Slow SMA window ({slow_w}) >= available price bars ({len(bt_hist)} "
+                            f"for {cached_tf}); increase Chart Horizon or lower Slow SMA window "
+                            f"below {len(bt_hist)} to generate crossover signals."
+                        )
+
                     regime_stress_series = None
                     if use_regime_filter:
-                        hmm_period = "2y" if cached_tf in ("1mo", "3mo", "6mo") else cached_tf
+                        # Fetch extra history for HMM warmup before aligning to the visible backtest window
+                        hmm_period = "2y" if cached_tf in ("1mo", "3mo", "6mo", "1y") else "5y"
                         hmm_bt_res = _cached_hmm_regimes(bt_ticker, hmm_period, 10)
                         if hmm_bt_res is None:
                             st.warning(
@@ -2031,6 +2101,7 @@ if "results_df" in st.session_state:
                         oversold=float(rsi_os),
                         overbought=float(rsi_ob),
                         transaction_cost_bps=float(bt_cost_bps),
+                        rf_rate=risk_free_rate,
                         regime_stress_prob=regime_stress_series,
                         stress_threshold=float(stress_thresh),
                     )
@@ -2062,19 +2133,21 @@ if "results_df" in st.session_state:
                         )
 
                     st.caption("Strategy Performance" + (" (Filtered)" if bt_res["regime_filter_active"] else ""))
-                    s1, s2, s3, s4, s5, s6 = st.columns(6)
+                    s1, s2, s3 = st.columns(3)
                     s1.metric("Total Return", f"{s_m['total_return_pct']:.2f}%", delta=f"{s_m['total_return_pct'] - b_m['total_return_pct']:+.2f}% vs B&H")
                     s2.metric("CAGR", f"{s_m['cagr_pct']:.2f}%")
                     s3.metric("Sharpe Ratio", f"{s_m['sharpe_ratio']:.2f}")
+                    s4, s5, s6 = st.columns(3)
                     s4.metric("Max Drawdown", f"{s_m['max_drawdown_pct']:.2f}%")
                     s5.metric("Win Rate", f"{s_m['win_rate_pct']:.1f}%")
                     s6.metric("Total Trades", f"{s_m['num_trades']}")
 
                     st.caption("Buy & Hold Benchmark")
-                    b1, b2, b3, b4, b5, b6 = st.columns(6)
+                    b1, b2, b3 = st.columns(3)
                     b1.metric("B&H Return", f"{b_m['total_return_pct']:.2f}%")
                     b2.metric("B&H CAGR", f"{b_m['cagr_pct']:.2f}%")
                     b3.metric("B&H Sharpe", f"{b_m['sharpe_ratio']:.2f}")
+                    b4, b5, b6 = st.columns(3)
                     b4.metric("B&H Max DD", f"{b_m['max_drawdown_pct']:.2f}%")
                     b5.metric("B&H Win Rate", f"{b_m['win_rate_pct']:.1f}%")
                     b6.metric("B&H Trades", f"{b_m['num_trades']}")
@@ -2120,10 +2193,10 @@ if "results_df" in st.session_state:
                     )
                     fig_bt.update_layout(
                         height=420,
-                        margin={"t": 72, "b": 12, "l": 12, "r": 12},
+                        margin={"t": 84, "b": 56, "l": 12, "r": 12},
                         yaxis_title=f"Portfolio Value ({bt_sym})",
                         yaxis_tickprefix=bt_sym,
-                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 1.0, "xanchor": "right"},
+                        legend={"orientation": "h", "yanchor": "top", "y": -0.22, "x": 0.5, "xanchor": "center"},
                     )
                     st.plotly_chart(fig_bt, use_container_width=True)
 

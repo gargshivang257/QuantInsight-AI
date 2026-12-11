@@ -21,6 +21,7 @@ jobs:
         run: |
           python - <<'PY'
           from playwright.sync_api import sync_playwright
+          import sys
           import time
 
           URL = "https://quantinsight-ai.streamlit.app/"
@@ -28,52 +29,66 @@ jobs:
           with sync_playwright() as p:
               browser = p.chromium.launch(headless=True)
               page = browser.new_page()
-
-              print("Opening Streamlit app...")
-
-              response = page.goto(
-                  URL,
-                  wait_until="domcontentloaded",
-                  timeout=60000
-              )
-
-              print("HTTP status:", response.status if response else "Unknown")
-
-              time.sleep(5)
-
-              print("Page title:", page.title())
-
-              wake_button = page.get_by_role(
-                  "button",
-                  name="Yes, get this app back up!",
-                  exact=True
-              )
+              has_exception = False
 
               try:
-                  wake_button.wait_for(
-                      state="visible",
-                      timeout=20000
+                  print("Opening Streamlit app...")
+
+                  response = page.goto(
+                      URL,
+                      wait_until="domcontentloaded",
+                      timeout=60000
                   )
 
-                  print("Sleeping app detected!")
-                  print("Clicking wake-up button...")
+                  print("HTTP status:", response.status if response else "Unknown")
 
-                  wake_button.click()
+                  time.sleep(5)
 
-                  print("Waiting for app to restart...")
-                  page.wait_for_timeout(60000)
+                  print("Page title:", page.title())
 
-              except Exception:
-                  print("Wake-up button not detected.")
-                  print("The app may already be awake.")
+                  wake_button = page.get_by_role(
+                      "button",
+                      name="Yes, get this app back up!",
+                      exact=True
+                  )
 
-              print("Final page title:", page.title())
-              print("Final URL:", page.url)
+                  try:
+                      wake_button.wait_for(
+                          state="visible",
+                          timeout=20000
+                      )
 
-              print("Page content preview:")
-              print(page.locator("body").inner_text()[:1000])
+                      print("Sleeping app detected!")
+                      print("Clicking wake-up button...")
 
-              browser.close()
+                      wake_button.click()
+
+                      print("Waiting for app to restart...")
+                      page.wait_for_timeout(60000)
+
+                  except Exception:
+                      print("Wake-up button not detected.")
+                      print("The app may already be awake.")
+
+                  print("Final page title:", page.title())
+                  print("Final URL:", page.url)
+
+                  print("Page content preview:")
+                  print(page.locator("body").inner_text()[:1000])
+
+                  exception_locator = page.locator('[data-testid="stException"]')
+                  for idx in range(exception_locator.count()):
+                      node = exception_locator.nth(idx)
+                      if node.is_visible():
+                          print("ERROR: Streamlit exception visible on live page:")
+                          print(node.inner_text()[:1000])
+                          has_exception = True
+                          break
+              finally:
+                  browser.close()
+
+          if has_exception:
+              sys.exit(1)
 
           print("Workflow completed.")
           PY
