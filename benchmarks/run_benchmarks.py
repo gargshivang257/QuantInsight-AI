@@ -34,7 +34,13 @@ logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.E
 
 import tools
 from backtest_engine import run_strategy_backtest
-from quant_engine import compute_portfolio_metrics, compute_returns
+from quant_engine import (
+    compare_covariance_oos_volatility,
+    compute_portfolio_metrics,
+    compute_returns,
+    optimize_portfolio,
+    run_monte_carlo_gbm,
+)
 
 TRADING_DAYS_5Y = 252 * 5
 DEFAULT_ITERATIONS = 20
@@ -225,6 +231,28 @@ def run_benchmarks(mode: str = "offline", iterations: int = DEFAULT_ITERATIONS) 
         iterations=iterations,
     )
 
+    mc_stats = _measure_iterations(
+        lambda: run_monte_carlo_gbm(
+            returns_df,
+            weights=weights,
+            n_paths=1000,
+            n_days=252,
+            seed=42,
+        ),
+        iterations=iterations,
+    )
+
+    markowitz_stats = _measure_iterations(
+        lambda: optimize_portfolio(
+            returns_df,
+            use_ledoit_wolf=False,
+            n_frontier_points=30,
+        ),
+        iterations=iterations,
+    )
+
+    lw_oos_comparison = compare_covariance_oos_volatility(returns_df)
+
     if mode == "live":
         uncached_stats, cached_stats = _benchmark_data_retrieval_live(iterations=iterations)
     else:
@@ -247,9 +275,9 @@ def run_benchmarks(mode: str = "offline", iterations: int = DEFAULT_ITERATIONS) 
             "data_retrieval_cached": cached_stats,
         },
         "placeholders": {
-            "monte_carlo_1000_ms": None,
-            "markowitz_solve_ms": None,
-            "ledoit_wolf_oos_vol_diff": None,
+            "monte_carlo_1000_ms": mc_stats["p50"],
+            "markowitz_solve_ms": markowitz_stats["p50"],
+            "ledoit_wolf_oos_vol_diff": round(float(lw_oos_comparison["oos_vol_diff"]), 6),
             "hmm_drawdown_reduction_pct": None,
             "mlp_vs_ewma_rmse_delta": None,
             "ai_grounding_pass_rate": None,

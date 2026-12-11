@@ -42,7 +42,17 @@ def test_run_benchmarks_offline_schema_and_placeholders(tmp_path):
         "ai_grounding_pass_rate",
     }
     assert set(data["placeholders"].keys()) == expected_placeholders
-    assert all(val is None for val in data["placeholders"].values())
+    assert isinstance(data["placeholders"]["monte_carlo_1000_ms"], float)
+    assert data["placeholders"]["monte_carlo_1000_ms"] >= 0.0
+    assert isinstance(data["placeholders"]["markowitz_solve_ms"], float)
+    assert data["placeholders"]["markowitz_solve_ms"] >= 0.0
+    assert isinstance(data["placeholders"]["ledoit_wolf_oos_vol_diff"], float)
+    for future_key in (
+        "hmm_drawdown_reduction_pct",
+        "mlp_vs_ewma_rmse_delta",
+        "ai_grounding_pass_rate",
+    ):
+        assert data["placeholders"][future_key] is None
 
 
 def test_compare_renders_markdown_table_with_improvement():

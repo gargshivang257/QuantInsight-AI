@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 from datetime import time as dtime
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objs as go
@@ -17,9 +18,16 @@ import streamlit as st
 from agent import run_portfolio_analysis, run_quant_agent
 from backtest_engine import run_strategy_backtest
 from quant_engine import (
+    TRADING_DAYS_PER_YEAR,
+    compare_covariance_oos_volatility,
     compute_correlation_matrix,
+    compute_pca_decomposition,
     compute_portfolio_metrics,
     compute_returns,
+    normalize_weights,
+    optimize_portfolio,
+    run_monte_carlo_gbm,
+    run_stress_tests,
 )
 from tools import get_news, get_news_items, get_stock_history, get_stock_metrics
 
@@ -89,6 +97,11 @@ def _reset_equal_weights(tickers: list[str]) -> None:
     eq = round(100.0 / len(tickers), 2)
     for t in tickers:
         st.session_state[f"weight_{t}"] = eq
+
+
+def _apply_max_sharpe_weights(weights_map: dict[str, float]) -> None:
+    for ticker, weight in weights_map.items():
+        st.session_state[f"weight_{ticker}"] = round(float(weight) * 100.0, 2)
 
 
 with st.sidebar:
@@ -281,12 +294,13 @@ if "results_df" in st.session_state:
             )
             corr_df = compute_correlation_matrix(returns_df)
 
-    tab_market, tab_tech, tab_ai, tab_risk, tab_backtest = st.tabs(
+    tab_market, tab_tech, tab_ai, tab_risk, tab_opt, tab_backtest = st.tabs(
         [
             "📈 Market View",
             "📉 Technical Terminal",
             "🤖 AI Quant Reasoning",
             "📊 Portfolio Risk",
+            "🧪 Portfolio Optimization & Risk Lab",
             "⏪ Strategy Backtest",
         ]
     )
@@ -603,6 +617,300 @@ if "results_df" in st.session_state:
                     margin={"t": 40, "b": 10, "l": 10, "r": 10},
                 )
                 st.plotly_chart(fig_corr, use_container_width=True)
+
+    with tab_opt:
+        st.markdown("### 🧪 Portfolio Optimization & Risk Lab")
+        if returns_df.empty or portfolio_metrics is None or len(returns_df) < 2:
+            st.warning(
+                "Insufficient overlapping historical return data (minimum 2 trading days) "
+                "to run optimization and risk simulations."
+            )
+        else:
+            ctrl_lw, ctrl_btn = st.columns([2, 1])
+            with ctrl_lw:
+                use_ledoit_wolf = st.checkbox(
+                    "Use Ledoit-Wolf Covariance Shrinkage",
+                    value=False,
+                    key="use_ledoit_wolf_shrinkage",
+                    help=(
+                        "Applies Ledoit-Wolf shrinkage to stabilize covariance estimates "
+                        "and reduce estimation error on noisy return histories."
+                    ),
+                )
+
+            t_opt_start = time.perf_counter()
+            opt_res = optimize_portfolio(
+                returns_df,
+                use_ledoit_wolf=use_ledoit_wolf,
+                n_frontier_points=30,
+            )
+            markowitz_ms = (time.perf_counter() - t_opt_start) * 1000.0
+
+            max_sharpe_info = opt_res["max_sharpe"]
+            min_vol_info = opt_res["min_volatility"]
+            frontier_pts = opt_res["efficient_frontier"]
+
+            with ctrl_btn:
+                st.button(
+                    "Apply Max Sharpe Weights",
+                    on_click=_apply_max_sharpe_weights,
+                    args=(max_sharpe_info["weights"],),
+                    type="primary",
+                    use_container_width=True,
+                )
+
+            # Compute Current portfolio coordinates on the same annualized mean/cov basis
+            curr_w_arr = normalize_weights(active_weights, returns_df.columns)
+            ann_means = returns_df.mean().to_numpy(dtype=float) * TRADING_DAYS_PER_YEAR
+            cov_mat = opt_res["covariance_matrix"].to_numpy(dtype=float)
+            curr_ret = float(curr_w_arr @ ann_means)
+            curr_vol = float(np.sqrt(max(float(curr_w_arr @ cov_mat @ curr_w_arr), 0.0)))
+            curr_sharpe = (curr_ret - opt_res["rf_rate"]) / curr_vol if curr_vol > 1e-12 else 0.0
+
+            o1, o2, o3, o4 = st.columns(4)
+            o1.metric("Current Sharpe", f"{curr_sharpe:.2f}")
+            o2.metric(
+                "Max Sharpe",
+                f"{max_sharpe_info['sharpe']:.2f}",
+                delta=f"{max_sharpe_info['sharpe'] - curr_sharpe:+.2f}",
+            )
+            o3.metric("Max Sharpe Ann. Vol", f"{max_sharpe_info['volatility'] * 100:.2f}%")
+            o4.metric("Min Volatility Ann. Vol", f"{min_vol_info['volatility'] * 100:.2f}%")
+
+            max_w_str = " · ".join(
+                f"{t}: {w * 100:.1f}%" for t, w in max_sharpe_info["weights"].items()
+            )
+            min_w_str = " · ".join(
+                f"{t}: {w * 100:.1f}%" for t, w in min_vol_info["weights"].items()
+            )
+            st.caption(f"**Max Sharpe Weights:** {max_w_str}")
+            st.caption(f"**Min Volatility Weights:** {min_w_str}")
+
+            # 1. Interactive Plotly Efficient Frontier Scatter
+            fig_ef = go.Figure()
+            fig_ef.add_trace(
+                go.Scatter(
+                    x=[pt["volatility"] * 100.0 for pt in frontier_pts],
+                    y=[pt["return"] * 100.0 for pt in frontier_pts],
+                    mode="lines+markers",
+                    name="Efficient Frontier",
+                    marker={"size": 6, "color": [pt["sharpe"] for pt in frontier_pts], "colorscale": "Viridis"},
+                    line={"color": "rgba(255, 255, 255, 0.35)", "width": 2},
+                    text=[f"Sharpe: {pt['sharpe']:.2f}" for pt in frontier_pts],
+                    hovertemplate=(
+                        "Vol: %{x:.2f}%<br>Return: %{y:.2f}%<br>%{text}<extra>Frontier</extra>"
+                    ),
+                )
+            )
+            fig_ef.add_trace(
+                go.Scatter(
+                    x=[curr_vol * 100.0],
+                    y=[curr_ret * 100.0],
+                    mode="markers",
+                    name="Current Portfolio",
+                    marker={"size": 14, "color": "#00d4ff", "symbol": "diamond"},
+                    hovertemplate=(
+                        f"Vol: {curr_vol * 100:.2f}%<br>Return: {curr_ret * 100:.2f}%"
+                        f"<br>Sharpe: {curr_sharpe:.2f}<extra>Current</extra>"
+                    ),
+                )
+            )
+            fig_ef.add_trace(
+                go.Scatter(
+                    x=[max_sharpe_info["volatility"] * 100.0],
+                    y=[max_sharpe_info["return"] * 100.0],
+                    mode="markers",
+                    name="Max Sharpe",
+                    marker={"size": 16, "color": "#00ff88", "symbol": "star"},
+                    hovertemplate=(
+                        f"Vol: {max_sharpe_info['volatility'] * 100:.2f}%<br>"
+                        f"Return: {max_sharpe_info['return'] * 100:.2f}%<br>"
+                        f"Sharpe: {max_sharpe_info['sharpe']:.2f}<extra>Max Sharpe</extra>"
+                    ),
+                )
+            )
+            fig_ef.add_trace(
+                go.Scatter(
+                    x=[min_vol_info["volatility"] * 100.0],
+                    y=[min_vol_info["return"] * 100.0],
+                    mode="markers",
+                    name="Min Volatility",
+                    marker={"size": 14, "color": "#ffaa00", "symbol": "triangle-up"},
+                    hovertemplate=(
+                        f"Vol: {min_vol_info['volatility'] * 100:.2f}%<br>"
+                        f"Return: {min_vol_info['return'] * 100:.2f}%<br>"
+                        f"Sharpe: {min_vol_info['sharpe']:.2f}<extra>Min Volatility</extra>"
+                    ),
+                )
+            )
+            fig_ef.update_layout(
+                title="Markowitz Efficient Frontier (Long-Only)",
+                template="plotly_dark",
+                height=420,
+                margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                xaxis_title="Annualized Volatility (%)",
+                yaxis_title="Expected Annualized Return (%)",
+                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+            )
+            st.plotly_chart(fig_ef, use_container_width=True)
+
+            # 2. Vectorized Monte Carlo GBM (1,000 paths x 252 trading days)
+            t_mc_start = time.perf_counter()
+            mc_res = run_monte_carlo_gbm(
+                returns_df,
+                active_weights,
+                n_paths=1000,
+                n_days=TRADING_DAYS_PER_YEAR,
+                seed=42,
+                use_ledoit_wolf=use_ledoit_wolf,
+            )
+            monte_carlo_ms = (time.perf_counter() - t_mc_start) * 1000.0
+
+            st.markdown("#### 🎲 Monte Carlo GBM Simulation (1,000 Paths × 252 Trading Days)")
+            mc1, mc2, mc3 = st.columns(3)
+            mc1.metric("Median 1Y Return", f"{mc_res['median_terminal_return'] * 100:.2f}%")
+            mc2.metric("95% Terminal VaR", f"{mc_res['var_95'] * 100:.2f}%")
+            mc3.metric("95% CVaR (Expected Shortfall)", f"{mc_res['cvar_95'] * 100:.2f}%")
+
+            mc_days = mc_res["days"]
+            p5_pct = mc_res["percentile_paths"]["p5"] * 100.0
+            p50_pct = mc_res["percentile_paths"]["p50"] * 100.0
+            p95_pct = mc_res["percentile_paths"]["p95"] * 100.0
+
+            fig_mc = go.Figure()
+            fig_mc.add_trace(
+                go.Scatter(
+                    x=mc_days,
+                    y=p95_pct,
+                    mode="lines",
+                    name="95th Percentile",
+                    line={"color": "#00ff88", "width": 1.5, "dash": "dash"},
+                )
+            )
+            fig_mc.add_trace(
+                go.Scatter(
+                    x=mc_days,
+                    y=p5_pct,
+                    mode="lines",
+                    name="5th Percentile",
+                    fill="tonexty",
+                    fillcolor="rgba(0, 212, 255, 0.16)",
+                    line={"color": "#ff4b4b", "width": 1.5, "dash": "dash"},
+                )
+            )
+            fig_mc.add_trace(
+                go.Scatter(
+                    x=mc_days,
+                    y=p50_pct,
+                    mode="lines",
+                    name="50th Percentile (Median)",
+                    line={"color": "#00d4ff", "width": 2.5},
+                )
+            )
+            fig_mc.update_layout(
+                title="Simulated 1-Year Cumulative Return Fan Chart (%)",
+                template="plotly_dark",
+                height=380,
+                margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                xaxis_title="Trading Days",
+                yaxis_title="Cumulative Return (%)",
+                legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+            )
+            st.plotly_chart(fig_mc, use_container_width=True)
+
+            # 3. PCA Variance Decomposition & Historical Stress Tests
+            col_pca, col_stress = st.columns(2)
+            with col_pca:
+                st.markdown("#### 🧬 PCA Variance Decomposition")
+                pca_res = compute_pca_decomposition(returns_df)
+                pca_df = pd.DataFrame(
+                    {
+                        "Component": pca_res["component_labels"],
+                        "Explained Variance (%)": pca_res["explained_variance_ratio"] * 100.0,
+                    }
+                )
+                fig_pca = px.bar(
+                    pca_df,
+                    x="Component",
+                    y="Explained Variance (%)",
+                    title="Principal Component Variance Share",
+                    text_auto=".1f",
+                    color="Explained Variance (%)",
+                    color_continuous_scale="Teal",
+                )
+                fig_pca.update_layout(
+                    template="plotly_dark",
+                    height=340,
+                    margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                    coloraxis_showscale=False,
+                )
+                st.plotly_chart(fig_pca, use_container_width=True)
+
+                pc1_str = " · ".join(
+                    f"{a}: {v:+.2f}" for a, v in pca_res["top_component_loadings"].items()
+                )
+                st.caption(f"**PC1 Loadings:** {pc1_str}")
+
+            with col_stress:
+                st.markdown("#### ⚡ Historical Stress-Test Comparison")
+                stress_prices_dict = {}
+                for ticker in returns_df.columns:
+                    long_hist = get_stock_history(ticker, period="10y")
+                    if not long_hist.empty and "Close" in long_hist.columns:
+                        stress_prices_dict[ticker] = long_hist["Close"]
+
+                stress_results: list[dict] = []
+                if len(stress_prices_dict) == len(returns_df.columns):
+                    stress_returns_df = compute_returns(pd.DataFrame(stress_prices_dict))
+                    if not stress_returns_df.empty and len(stress_returns_df) >= 2:
+                        stress_results = run_stress_tests(
+                            stress_returns_df,
+                            active_weights,
+                            max_sharpe_info["weights"],
+                        )
+
+                if stress_results:
+                    stress_rows = [
+                        {
+                            "Scenario": row["scenario"],
+                            "Window": f"{row['start_date']} → {row['end_date']}",
+                            "Current Return": row["current_total_return"] * 100.0,
+                            "Max Sharpe Return": row["max_sharpe_total_return"] * 100.0,
+                            "Current Max DD": row["current_max_drawdown"] * 100.0,
+                            "Max Sharpe Max DD": row["max_sharpe_max_drawdown"] * 100.0,
+                        }
+                        for row in stress_results
+                    ]
+                    stress_df = pd.DataFrame(stress_rows)
+                    styled_stress = stress_df.style.format(
+                        {
+                            "Current Return": "{:+.2f}%",
+                            "Max Sharpe Return": "{:+.2f}%",
+                            "Current Max DD": "{:.2f}%",
+                            "Max Sharpe Max DD": "{:.2f}%",
+                        }
+                    )
+                    st.dataframe(styled_stress, use_container_width=True, hide_index=True)
+                else:
+                    st.info(
+                        "Overlapping price history does not cover the preset 2020 COVID Crash "
+                        "(2020-02-19 to 2020-03-23) or 2022 Rate-Hike Drawdown "
+                        "(2022-01-03 to 2022-10-12) windows."
+                    )
+
+            # 4. Collapsible Compute Telemetry Expander
+            with st.expander("⏱️ Compute Telemetry", expanded=False):
+                tel1, tel2, tel3 = st.columns(3)
+                tel1.metric("Markowitz Optimization", f"{markowitz_ms:.2f} ms")
+                tel2.metric("Monte Carlo (1,000 paths)", f"{monte_carlo_ms:.2f} ms")
+                if len(returns_df) >= 10:
+                    oos_cmp = compare_covariance_oos_volatility(returns_df)
+                    tel3.metric(
+                        "Ledoit-Wolf OOS Vol Diff",
+                        f"{oos_cmp['oos_vol_diff'] * 100:+.2f}%",
+                    )
+                else:
+                    tel3.metric("Ledoit-Wolf OOS Vol Diff", "N/A (<10d)")
 
     with tab_backtest:
         st.markdown("### ⏪ Strategy Backtesting Engine")
