@@ -45,7 +45,7 @@ Measured offline across 20 iterations (`python benchmarks/run_benchmarks.py --ou
 | `data_retrieval_uncached` | 4.88 | 4.75 | 6.32 | 5.92 | Normalized ticker lookup |
 | `data_retrieval_cached` | 0.34 | 0.32 | 0.43 | 0.45 | **14.7x speedup** over uncached retrieval |
 
-### Quantitative, ML & Grounding Capabilities (Added in Phases 5–8)
+### Quantitative, ML & Grounding Capabilities
 
 | Metric | Before (`fbbd836`) | After (`4cea3f6`) |
 | :--- | :---: | :---: |
