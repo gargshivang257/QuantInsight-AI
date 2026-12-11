@@ -17,7 +17,7 @@ import streamlit as st
 
 from agent import run_portfolio_analysis, run_quant_agent
 from backtest_engine import run_strategy_backtest
-from ml_engine import REGIME_COLORS, fit_hmm_regimes
+from ml_engine import REGIME_COLORS, fit_hmm_regimes, forecast_volatility_mlp
 from quant_engine import (
     BENCHMARK_OPTIONS,
     CALENDAR_DROP_WARNING_PCT,
@@ -97,6 +97,21 @@ def _cached_hmm_regimes(
     if hist.empty or "Close" not in hist.columns or len(hist) < 40:
         return None
     return fit_hmm_regimes(hist, vol_window=vol_window, seed=42)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_vol_forecast(
+    ticker: str,
+    period: str,
+    vol_window: int,
+) -> dict | None:
+    hist = get_stock_history(ticker, period=period)
+    if hist.empty or "Close" not in hist.columns or len(hist) < 90:
+        return None
+    try:
+        return forecast_volatility_mlp(hist, vol_window=vol_window, seed=42)
+    except ValueError:
+        return None
 
 
 def _now_et() -> datetime:
@@ -1208,6 +1223,98 @@ if "results_df" in st.session_state:
                         margin={"t": 45, "b": 10, "l": 10, "r": 10},
                     )
                     st.plotly_chart(fig_tmat, use_container_width=True)
+
+                st.markdown("---")
+                st.markdown("#### 📈 Volatility Forecast (HMM → MLP vs. RiskMetrics EWMA)")
+                st.caption(
+                    "Chronological 75/25 out-of-sample forecast of forward 5-day annualized realized "
+                    "volatility using RiskMetrics EWMA (λ=0.94), MLP-Only, and combined HMM → MLP "
+                    "(with train-only StandardScaler)."
+                )
+
+                vol_res = _cached_vol_forecast(hmm_ticker, hmm_horizon, hmm_vol_window)
+                if vol_res is None:
+                    st.info(
+                        f"Need at least ~90 trading days of history to train and evaluate the "
+                        f"HMM → MLP volatility forecaster for {hmm_ticker} ({hmm_horizon})."
+                    )
+                else:
+                    latest_vf = vol_res["latest_forecast"]
+                    vf1, vf2, vf3 = st.columns(3)
+                    vf1.metric(
+                        "Next-5d Vol Forecast (HMM → MLP)",
+                        f"{latest_vf['hmm_mlp'] * 100:.2f}%",
+                        delta=f"{(latest_vf['hmm_mlp'] - latest_vf['ewma']) * 100:+.2f}% vs EWMA",
+                        delta_color="off",
+                    )
+                    vf2.metric(
+                        "Next-5d EWMA Baseline (λ = 0.94)",
+                        f"{latest_vf['ewma'] * 100:.2f}%",
+                    )
+                    vf3.metric(
+                        "Next-5d MLP-Only Forecast",
+                        f"{latest_vf['mlp_only'] * 100:.2f}%",
+                        delta=f"OOS Window: {vol_res['test_observations']}d",
+                        delta_color="off",
+                    )
+
+                    oos_preds = vol_res["predictions"]
+                    fig_vol = go.Figure()
+                    fig_vol.add_trace(
+                        go.Scatter(
+                            x=oos_preds.index,
+                            y=oos_preds["realized_vol"] * 100.0,
+                            mode="lines",
+                            name="OOS Realized Vol (5d fwd)",
+                            line={"color": "#ffffff", "width": 1.8},
+                        )
+                    )
+                    fig_vol.add_trace(
+                        go.Scatter(
+                            x=oos_preds.index,
+                            y=oos_preds["ewma_pred"] * 100.0,
+                            mode="lines",
+                            name="EWMA (λ=0.94)",
+                            line={"color": "#ffaa00", "width": 1.8, "dash": "dot"},
+                        )
+                    )
+                    fig_vol.add_trace(
+                        go.Scatter(
+                            x=oos_preds.index,
+                            y=oos_preds["hmm_mlp_pred"] * 100.0,
+                            mode="lines",
+                            name="HMM → MLP",
+                            line={"color": "#00d4ff", "width": 2.2},
+                        )
+                    )
+                    fig_vol.update_layout(
+                        title=f"{hmm_ticker} Out-of-Sample Annualized Volatility Forecast ({hmm_horizon})",
+                        template="plotly_dark",
+                        height=380,
+                        margin={"t": 45, "b": 10, "l": 10, "r": 10},
+                        yaxis_title="Annualized Volatility (%)",
+                        yaxis_ticksuffix="%",
+                        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+                    )
+                    st.plotly_chart(fig_vol, use_container_width=True)
+
+                    eval_df = vol_res["metrics_table"].copy()
+                    eval_df.columns = ["Model", "OOS RMSE (% pts)", "OOS MAE (% pts)"]
+                    eval_df["OOS RMSE (% pts)"] = eval_df["OOS RMSE (% pts)"] * 100.0
+                    eval_df["OOS MAE (% pts)"] = eval_df["OOS MAE (% pts)"] * 100.0
+                    styled_eval = eval_df.style.format(
+                        {
+                            "OOS RMSE (% pts)": "{:.2f}%",
+                            "OOS MAE (% pts)": "{:.2f}%",
+                        }
+                    )
+                    st.dataframe(styled_eval, use_container_width=True, hide_index=True)
+                    st.caption(
+                        f"Train samples: {vol_res['train_observations']}d | "
+                        f"Out-of-sample test samples: {vol_res['test_observations']}d | "
+                        f"HMM → MLP vs. EWMA RMSE delta: "
+                        f"{vol_res['mlp_vs_ewma_rmse_delta'] * 100:+.2f}% pts"
+                    )
 
     with tab_backtest:
         st.markdown("### ⏪ Strategy Backtesting Engine")

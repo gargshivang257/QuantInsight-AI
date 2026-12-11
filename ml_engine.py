@@ -12,13 +12,21 @@ os.environ.setdefault("LOKY_MAX_CPU_COUNT", "1")
 
 from hmmlearn import _hmmc
 from hmmlearn.hmm import GaussianHMM
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 TRADING_DAYS_PER_YEAR = 252
 MIN_HMM_OBSERVATIONS = 30
+MIN_VOL_MLP_OBSERVATIONS = 60
 DEFAULT_VOL_WINDOW = 10
 DEFAULT_TRAIN_FRACTION = 0.6
 DEFAULT_INITIAL_TRAIN_OBS = 90
 DEFAULT_REFIT_STEP = 42
+DEFAULT_EWMA_LAMBDA = 0.94
+DEFAULT_VOL_HORIZON = 5
+DEFAULT_MLP_TRAIN_FRACTION = 0.75
 
 CANONICAL_LABELS: dict[int, str] = {
     0: "Low-Vol",
@@ -351,4 +359,209 @@ def fit_hmm_regimes(
         "current_regime": current_regime,
         "vol_window": vol_window,
         "warning": warning,
+    }
+
+
+def compute_ewma_volatility(
+    prices: pd.Series | pd.DataFrame,
+    lam: float = DEFAULT_EWMA_LAMBDA,
+) -> pd.Series:
+    """Compute causal RiskMetrics EWMA annualized volatility from prices.
+
+    Uses the recursive variance update ``sigma_t^2 = lam * sigma_{t-1}^2 + (1 - lam) * r_t^2``
+    on daily log returns so that the estimate at time ``t`` depends strictly on
+    observations ``<= t``.
+    """
+    if not 0.0 < lam < 1.0:
+        raise ValueError("lam must be strictly between 0.0 and 1.0.")
+
+    close = _extract_close_series(prices)
+    if len(close) < 2:
+        return pd.Series(dtype=float, name="ewma_vol")
+
+    log_ret = np.log(close / close.shift(1)).dropna()
+    if log_ret.empty:
+        return pd.Series(dtype=float, name="ewma_vol")
+
+    ewma_var = log_ret.pow(2).ewm(alpha=1.0 - lam, adjust=False).mean()
+    ewma_vol = np.sqrt(np.maximum(ewma_var, 0.0)) * np.sqrt(TRADING_DAYS_PER_YEAR)
+    ewma_vol.name = "ewma_vol"
+    return ewma_vol
+
+
+def _build_mlp_pipeline(seed: int) -> Pipeline:
+    """Build a scikit-learn Pipeline with StandardScaler + two-layer MLPRegressor."""
+    return Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            (
+                "mlp",
+                MLPRegressor(
+                    hidden_layer_sizes=(32, 16),
+                    max_iter=500,
+                    early_stopping=False,
+                    random_state=seed,
+                ),
+            ),
+        ]
+    )
+
+
+def forecast_volatility_mlp(
+    prices: pd.Series | pd.DataFrame,
+    horizon: int = DEFAULT_VOL_HORIZON,
+    train_fraction: float = DEFAULT_MLP_TRAIN_FRACTION,
+    ewma_lambda: float = DEFAULT_EWMA_LAMBDA,
+    vol_window: int = DEFAULT_VOL_WINDOW,
+    seed: int = 42,
+    hmm_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Forecast forward annualized realized volatility using EWMA, MLP-only, and HMM -> MLP.
+
+    Enforces strict chronological train/test splitting with an overlapping-horizon purge gap
+    so neither the target ``shift(-horizon)`` nor ``StandardScaler`` leaks future information
+    into out-of-sample evaluation.
+    """
+    if horizon < 1:
+        raise ValueError("horizon must be >= 1.")
+    if not 0.5 <= train_fraction <= 0.9:
+        raise ValueError("train_fraction must be between 0.5 and 0.9.")
+    if not 0.0 < ewma_lambda < 1.0:
+        raise ValueError("ewma_lambda must be strictly between 0.0 and 1.0.")
+
+    close = _extract_close_series(prices)
+    if len(close) < MIN_VOL_MLP_OBSERVATIONS:
+        raise ValueError(
+            f"Need at least {MIN_VOL_MLP_OBSERVATIONS} price observations for volatility "
+            f"forecasting (got {len(close)})."
+        )
+
+    log_ret = np.log(close / close.shift(1)).dropna()
+    ewma_vol = compute_ewma_volatility(close, lam=ewma_lambda)
+
+    if hmm_result is None:
+        hmm_result = fit_hmm_regimes(close, vol_window=vol_window, seed=seed)
+    hmm_probs = hmm_result["regimes"][["p_low_vol", "p_normal", "p_stress"]]
+
+    # Strictly causal features known at close of day t
+    feature_df = pd.DataFrame(
+        {
+            "ret_lag_0": log_ret,
+            "ret_lag_1": log_ret.shift(1),
+            "ret_lag_2": log_ret.shift(2),
+            "ret_lag_3": log_ret.shift(3),
+            "ret_lag_4": log_ret.shift(4),
+            "rvol_5d": log_ret.rolling(5, min_periods=5).std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR),
+            "rvol_10d": log_ret.rolling(10, min_periods=10).std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR),
+            "rvol_21d": log_ret.rolling(21, min_periods=21).std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR),
+            "ewma_vol": ewma_vol,
+        },
+        index=log_ret.index,
+    )
+    causal_df = feature_df.join(hmm_probs, how="inner").dropna()
+
+    # Forward horizon-day annualized realized volatility target (t+1 .. t+horizon)
+    if horizon == 1:
+        fwd_vol = log_ret.abs() * np.sqrt(TRADING_DAYS_PER_YEAR)
+    else:
+        fwd_vol = (
+            log_ret.rolling(horizon, min_periods=horizon).std(ddof=1)
+            * np.sqrt(TRADING_DAYS_PER_YEAR)
+        )
+    target_vol = fwd_vol.shift(-horizon)
+
+    supervised_df = causal_df.copy()
+    supervised_df["target_vol"] = target_vol.reindex(causal_df.index)
+    supervised_df = supervised_df.dropna(subset=["target_vol"])
+
+    n_sup = len(supervised_df)
+    if n_sup < MIN_VOL_MLP_OBSERVATIONS:
+        raise ValueError(
+            f"Need at least {MIN_VOL_MLP_OBSERVATIONS} supervised observations after feature "
+            f"warmup (got {n_sup})."
+        )
+
+    split_idx = int(n_sup * train_fraction)
+    split_idx = max(30 + horizon, min(split_idx, n_sup - 5))
+    # Purge `horizon` rows at the boundary so no training target overlaps test returns
+    train_end = max(25, split_idx - horizon)
+
+    train_df = supervised_df.iloc[:train_end]
+    test_df = supervised_df.iloc[split_idx:]
+
+    base_cols = [
+        "ret_lag_0",
+        "ret_lag_1",
+        "ret_lag_2",
+        "ret_lag_3",
+        "ret_lag_4",
+        "rvol_5d",
+        "rvol_10d",
+        "rvol_21d",
+    ]
+    hmm_cols = [*base_cols, "p_low_vol", "p_normal", "p_stress"]
+
+    y_train = train_df["target_vol"].to_numpy(dtype=float)
+    y_test = test_df["target_vol"].to_numpy(dtype=float)
+
+    mlp_only_pipe = _build_mlp_pipeline(seed=seed)
+    mlp_only_pipe.fit(train_df[base_cols], y_train)
+
+    hmm_mlp_pipe = _build_mlp_pipeline(seed=seed)
+    hmm_mlp_pipe.fit(train_df[hmm_cols], y_train)
+
+    ewma_pred = np.maximum(test_df["ewma_vol"].to_numpy(dtype=float), 1e-6)
+    mlp_only_pred = np.maximum(mlp_only_pipe.predict(test_df[base_cols]), 1e-6)
+    hmm_mlp_pred = np.maximum(hmm_mlp_pipe.predict(test_df[hmm_cols]), 1e-6)
+
+    predictions_df = pd.DataFrame(
+        {
+            "realized_vol": y_test,
+            "ewma_pred": ewma_pred,
+            "mlp_only_pred": mlp_only_pred,
+            "hmm_mlp_pred": hmm_mlp_pred,
+        },
+        index=test_df.index,
+    )
+
+    ewma_rmse = float(root_mean_squared_error(y_test, ewma_pred))
+    ewma_mae = float(mean_absolute_error(y_test, ewma_pred))
+    mlp_only_rmse = float(root_mean_squared_error(y_test, mlp_only_pred))
+    mlp_only_mae = float(mean_absolute_error(y_test, mlp_only_pred))
+    hmm_mlp_rmse = float(root_mean_squared_error(y_test, hmm_mlp_pred))
+    hmm_mlp_mae = float(mean_absolute_error(y_test, hmm_mlp_pred))
+
+    metrics = {
+        "ewma": {"rmse": ewma_rmse, "mae": ewma_mae},
+        "mlp_only": {"rmse": mlp_only_rmse, "mae": mlp_only_mae},
+        "hmm_mlp": {"rmse": hmm_mlp_rmse, "mae": hmm_mlp_mae},
+    }
+    metrics_table = pd.DataFrame(
+        [
+            {"model": f"EWMA (λ={ewma_lambda:.2f})", "rmse": ewma_rmse, "mae": ewma_mae},
+            {"model": "MLP-Only", "rmse": mlp_only_rmse, "mae": mlp_only_mae},
+            {"model": "HMM -> MLP", "rmse": hmm_mlp_rmse, "mae": hmm_mlp_mae},
+        ]
+    )
+
+    latest_row = causal_df.iloc[[-1]]
+    latest_forecast = {
+        "date": causal_df.index[-1],
+        "ewma": float(np.maximum(latest_row["ewma_vol"].iloc[0], 1e-6)),
+        "mlp_only": float(np.maximum(mlp_only_pipe.predict(latest_row[base_cols])[0], 1e-6)),
+        "hmm_mlp": float(np.maximum(hmm_mlp_pipe.predict(latest_row[hmm_cols])[0], 1e-6)),
+    }
+
+    return {
+        "predictions": predictions_df,
+        "metrics": metrics,
+        "metrics_table": metrics_table,
+        "mlp_vs_ewma_rmse_delta": float(hmm_mlp_rmse - ewma_rmse),
+        "latest_forecast": latest_forecast,
+        "train_observations": len(train_df),
+        "test_observations": len(test_df),
+        "horizon_days": int(horizon),
+        "ewma_lambda": float(ewma_lambda),
+        "mlp_only_pipeline": mlp_only_pipe,
+        "hmm_mlp_pipeline": hmm_mlp_pipe,
     }

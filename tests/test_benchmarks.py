@@ -49,11 +49,10 @@ def test_run_benchmarks_offline_schema_and_placeholders(tmp_path):
     assert isinstance(data["placeholders"]["ledoit_wolf_oos_vol_diff"], float)
     assert isinstance(data["placeholders"]["hmm_drawdown_reduction_pct"], float)
     assert data["placeholders"]["hmm_drawdown_reduction_pct"] > 0.0
-    for future_key in (
-        "mlp_vs_ewma_rmse_delta",
-        "ai_grounding_pass_rate",
-    ):
-        assert data["placeholders"][future_key] is None
+    assert isinstance(data["placeholders"]["mlp_vs_ewma_rmse_delta"], float)
+    assert isinstance(data["placeholders"]["ai_grounding_pass_rate"], float)
+    assert 0.0 <= data["placeholders"]["ai_grounding_pass_rate"] <= 1.0
+    assert data["placeholders"]["ai_grounding_pass_rate"] == 1.0
 
 
 def test_compare_renders_markdown_table_with_improvement():
@@ -70,10 +69,13 @@ def test_compare_renders_markdown_table_with_improvement():
         },
     }
     before["latency_ms"]["compute_portfolio_metrics"] = {"p50": 2.0, "p95": 4.0}
+    before["placeholders"]["mlp_vs_ewma_rmse_delta"] = None
 
     table = build_comparison_table(before, after)
     assert "| Metric | Before | After | % Improvement |" in table
     assert "`compute_portfolio_metrics` (P50)" in table
     assert "+50.00%" in table
     assert "`monte_carlo_1000_ms`" in table
+    assert "`mlp_vs_ewma_rmse_delta`" in table
+    assert "`ai_grounding_pass_rate`" in table
     assert "N/A" in table
