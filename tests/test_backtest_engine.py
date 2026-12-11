@@ -184,3 +184,70 @@ def test_short_history_handled_gracefully():
     res_one = run_strategy_backtest(one_bar, strategy="SMA Crossover", fast_window=5, slow_window=10)
     assert res_one["warning"] is not None
     assert res_one["trade_log"].empty
+
+
+def test_non_midnight_timestamp_alignment_and_zero_overlap_warning():
+    # Prices at 16:00 US/Eastern; stress series at 15:30+05:30 with a duplicate timestamp
+    base_dates = pd.date_range("2026-01-01", periods=16, freq="B")
+    price_idx = base_dates.tz_localize("US/Eastern") + pd.Timedelta(hours=16)
+    close_vals = [100.0 + i for i in range(10)] + [109.0, 95.0, 85.0, 75.0, 70.0, 68.0]
+    prices = pd.Series(close_vals, index=price_idx)
+
+    stress_idx = base_dates.tz_localize("Asia/Kolkata") + pd.Timedelta(hours=15, minutes=30)
+    stress_vals = [0.1] * 10 + [0.9] * 6
+    # Add an earlier same-day duplicate on day 10 (0.1) followed by 0.9 -> keep="last"
+    dup_ts = base_dates[10].tz_localize("Asia/Kolkata") + pd.Timedelta(hours=10)
+    stress_prob = pd.Series(
+        [*stress_vals[:10], 0.1, *stress_vals[10:]],
+        index=pd.DatetimeIndex([*stress_idx[:10], dup_ts, *stress_idx[10:]]),
+    )
+
+    res = run_strategy_backtest(
+        prices,
+        strategy="SMA Crossover",
+        fast_window=2,
+        slow_window=4,
+        transaction_cost_bps=0.0,
+        regime_stress_prob=stress_prob,
+        stress_threshold=0.6,
+    )
+    assert res["warning"] is None
+    assert res["position"].iloc[10] == 1.0
+    assert (res["position"].iloc[11:] == 0.0).all()
+
+    # Completely non-overlapping dates must emit a warning
+    disjoint_stress = pd.Series(
+        [0.9] * 5,
+        index=pd.date_range("2020-01-01", periods=5, freq="B"),
+    )
+    with pytest.warns(UserWarning, match="zero overlapping non-null dates"):
+        res_disjoint = run_strategy_backtest(
+            prices,
+            strategy="SMA Crossover",
+            fast_window=2,
+            slow_window=4,
+            regime_stress_prob=disjoint_stress,
+            stress_threshold=0.6,
+        )
+    assert res_disjoint["warning"] is not None
+    assert "zero overlapping" in res_disjoint["warning"]
+
+
+def test_wipeout_cagr_and_non_positive_price_filtering():
+    from backtest_engine import _compute_metrics
+
+    # Non-positive prices are filtered before pct_change so returns stay finite
+    dates = _make_dates(8)
+    prices = pd.Series([100.0, 0.0, -10.0, 105.0, 110.0, 115.0, 120.0, 125.0], index=dates)
+    res = run_strategy_backtest(prices, strategy="SMA Crossover", fast_window=2, slow_window=3)
+    assert len(res["strategy_equity"]) == 6
+    assert np.isfinite(res["strategy_equity"].to_numpy()).all()
+    assert np.isfinite(res["buy_hold_equity"].to_numpy()).all()
+
+    # 100% wipeout returns -100.0% CAGR (-1.0)
+    wipe_idx = _make_dates(4)
+    wipe_rets = pd.Series([0.0, 0.1, -0.5, -1.0], index=wipe_idx)
+    wipe_eq = pd.Series([10_000.0, 11_000.0, 5_500.0, 0.0], index=wipe_idx)
+    m = _compute_metrics(wipe_eq, wipe_rets, num_trades=1, win_rate_pct=0.0, initial_capital=10_000.0, rf_rate=0.04)
+    assert m["cagr_pct"] == pytest.approx(-100.0)
+    assert m["total_return_pct"] == pytest.approx(-100.0)

@@ -2,19 +2,27 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import time
 
 import streamlit as st
 from google import genai
 from google.genai import types
+from streamlit.errors import StreamlitSecretNotFoundError
 
 from tools import get_news, get_sentiment, get_stock_metrics
 
 
 @st.cache_resource
 def _get_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        try:
+            api_key = str(st.secrets.get("GEMINI_API_KEY", "") or "").strip()
+        except (StreamlitSecretNotFoundError, FileNotFoundError, KeyError, OSError):
+            api_key = ""
     if not api_key:
         raise ValueError(
             "GEMINI_API_KEY is not set. Add it to .env (local) or "
@@ -39,7 +47,12 @@ _PORTFOLIO_SYSTEM_INSTRUCTION = (
 )
 
 
-def _strip_json_fences(raw: str) -> str:
+_NON_RETRYABLE_HTTP_CODES = {400, 401, 403, 404}
+
+
+def _strip_json_fences(raw: str | None) -> str:
+    if not raw:
+        return ""
     text = raw.strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -51,13 +64,33 @@ def _strip_json_fences(raw: str) -> str:
     return text
 
 
+def _extract_http_status_code(exc: Exception) -> int | None:
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            return val
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        val = getattr(resp, "status_code", None)
+        if isinstance(val, int):
+            return val
+    match = re.search(r"\b(400|401|403|404)\b", str(exc))
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def _safe_generate(
     prompt: str,
     json_mode: bool = True,
     system_instruction: str | None = None,
     model: str | None = None,
 ) -> dict | str:
-    client = _get_client()
+    try:
+        client = _get_client()
+    except Exception as e:  # noqa: BLE001 — fail fast with zero retries on missing credentials
+        return {"error": str(e)}
+
     config_kwargs: dict = {}
     if json_mode:
         config_kwargs["response_mime_type"] = "application/json"
@@ -80,7 +113,9 @@ def _safe_generate(
                     kwargs["config"] = config
 
                 response = client.models.generate_content(**kwargs)
-                raw = response.text
+                raw = getattr(response, "text", None)
+                if raw is None:
+                    raise ValueError("Model returned empty response text (None)")
 
                 if json_mode:
                     return json.loads(_strip_json_fences(raw))
@@ -95,47 +130,60 @@ def _safe_generate(
             except Exception as e:  # noqa: BLE001 — resilient API retry boundary
                 last_error = str(e)
                 print(f"[agent] API error ({active_model}) on attempt {attempt + 1}: {e}")
+                if _extract_http_status_code(e) in _NON_RETRYABLE_HTTP_CODES:
+                    return {"error": last_error}
                 if attempt < max_attempts - 1:
                     time.sleep(2 ** attempt)
 
     return {"error": last_error}
 
 
+def _finite_float_or_none(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
 
 def _to_float(val: object, default: float = 0.0) -> float:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return default
+    finite = _finite_float_or_none(val)
+    return finite if finite is not None else default
 
 
 def _heuristic_result(stock_data: dict) -> dict:
-    rsi = _to_float(stock_data.get("rsi"), 50.0)
-    price = _to_float(stock_data.get("price"), 0.0)
-    ma = _to_float(stock_data.get("ma50"), 0.0)
+    rsi = _finite_float_or_none(stock_data.get("rsi"))
+    price = _finite_float_or_none(stock_data.get("price"))
+    ma = _finite_float_or_none(stock_data.get("ma50"))
 
     risk = 50
-    if rsi > 70:
-        risk += 20
-    elif rsi < 30:
-        risk -= 10
-    if ma and price < ma:
-        risk += 15
+    if rsi is not None:
+        if rsi > 70:
+            risk += 20
+        elif rsi < 30:
+            risk -= 10
+    if price is not None and ma is not None and ma > 0:
+        if price < ma:
+            risk += 15
+            trend_insight = "Price vs MA50 indicates downtrend"
+        else:
+            risk -= 5
+            trend_insight = "Price vs MA50 indicates uptrend"
     else:
-        risk -= 5
+        trend_insight = "MA50 is N/A"
     risk = max(0, min(100, risk))
 
     verdict = "SELL" if risk > 65 else "HOLD" if risk > 40 else "BUY"
-    trend   = "downtrend" if (ma and price < ma) else "uptrend"
+    rsi_insight = f"RSI = {rsi:.1f}" if rsi is not None else "RSI = N/A"
 
     return {
         "risk_score": risk,
         "verdict":    verdict,
         "reasoning": {
-            "rsi_insight":       f"RSI = {rsi:.1f}",
-            "trend_insight":     f"Price vs MA50 indicates {trend}",
+            "rsi_insight":       rsi_insight,
+            "trend_insight":     trend_insight,
             "sentiment_insight": "Sentiment fallback used (API unavailable)",
         },
         "fallback": True,
@@ -143,19 +191,21 @@ def _heuristic_result(stock_data: dict) -> dict:
 
 
 def _compute_base_risk(stock_data: dict) -> int:
-    rsi = _to_float(stock_data.get("rsi"), 50.0)
-    price = _to_float(stock_data.get("price"), 0.0)
-    ma = _to_float(stock_data.get("ma50"), 0.0)
+    rsi = _finite_float_or_none(stock_data.get("rsi"))
+    price = _finite_float_or_none(stock_data.get("price"))
+    ma = _finite_float_or_none(stock_data.get("ma50"))
 
     risk = 50
-    if rsi > 70:
-        risk += 20
-    elif rsi < 30:
-        risk -= 10
-    if ma and price < ma:
-        risk += 15
-    else:
-        risk -= 5
+    if rsi is not None:
+        if rsi > 70:
+            risk += 20
+        elif rsi < 30:
+            risk -= 10
+    if price is not None and ma is not None and ma > 0:
+        if price < ma:
+            risk += 15
+        else:
+            risk -= 5
     return max(0, min(100, risk))
 
 
@@ -176,9 +226,9 @@ def run_quant_agent(ticker: str, stock_data: dict | None = None) -> dict:
     news_content  = get_news(ticker) or f"{ticker} has mixed market sentiment."
     sentiment_data = get_sentiment(news_content)
 
-    price_val = _to_float(stock_data.get("price"), 0.0)
-    rsi_val = _to_float(stock_data.get("rsi"), 50.0)
-    ma50_val = _to_float(stock_data.get("ma50"), 0.0)
+    price_val = _finite_float_or_none(stock_data.get("price"))
+    rsi_val = _finite_float_or_none(stock_data.get("rsi"))
+    ma50_val = _finite_float_or_none(stock_data.get("ma50"))
 
     prompt = f"""
 You are a Senior Quantitative Financial Analyst. Analyze the stock below and
@@ -187,9 +237,9 @@ return ONLY valid JSON — no markdown, no extra text.
 STOCK DATA:
 {{
   "ticker":        "{ticker}",
-  "price":         {price_val},
-  "rsi_14":        {rsi_val},
-  "ma50":          {ma50_val},
+  "price":         {json.dumps(price_val)},
+  "rsi_14":        {json.dumps(rsi_val)},
+  "ma50":          {json.dumps(ma50_val)},
   "news_sentiment": {json.dumps(sentiment_data)},
   "base_risk_score": {base_risk}
 }}
@@ -288,16 +338,19 @@ def _build_portfolio_payload(
     portfolio_metrics: dict,
     correlation_matrix=None,
     ticker_data: dict[str, dict] | None = None,
+    benchmark: str = "SPY",
 ) -> dict:
     """Build a strictly grounded JSON payload from quant_engine outputs and ticker data."""
     eff_weights = portfolio_metrics.get("effective_weights", {}) or {}
-    beta_val = portfolio_metrics.get("beta")
+    beta_val = _finite_float_or_none(portfolio_metrics.get("beta"))
+    bench_symbol = (benchmark or "SPY").strip() or "SPY"
 
     metrics_block = {
         "sharpe_ratio": round(_to_float(portfolio_metrics.get("sharpe_ratio"), 0.0), 2),
         "sortino_ratio": round(_to_float(portfolio_metrics.get("sortino_ratio"), 0.0), 2),
         "max_drawdown_pct": round(_to_float(portfolio_metrics.get("max_drawdown"), 0.0) * 100.0, 2),
-        "beta_vs_spy": round(_to_float(beta_val, 0.0), 2) if beta_val is not None else None,
+        "benchmark": bench_symbol,
+        "beta": round(beta_val, 2) if beta_val is not None else None,
         "var_95_pct": round(_to_float(portfolio_metrics.get("var_95"), 0.0) * 100.0, 2),
         "annualized_return_pct": round(_to_float(portfolio_metrics.get("annualized_return"), 0.0) * 100.0, 2),
         "annualized_vol_pct": round(_to_float(portfolio_metrics.get("annualized_vol"), 0.0) * 100.0, 2),
@@ -316,11 +369,14 @@ def _build_portfolio_payload(
     for ticker in all_tickers:
         info = source_tickers.get(ticker, {})
         news_raw = str(info.get("news", "") or "").strip()
+        price_val = _finite_float_or_none(info.get("price"))
+        rsi_val = _finite_float_or_none(info.get("rsi"))
+        ma50_val = _finite_float_or_none(info.get("ma50"))
         per_ticker_block[ticker] = {
             "weight_pct": weights_pct.get(ticker, 0.0),
-            "price": round(float(info.get("price", 0.0)), 2) if info.get("price") is not None else None,
-            "rsi_14": round(float(info.get("rsi", 0.0)), 2) if info.get("rsi") is not None else None,
-            "ma50": round(float(info.get("ma50", 0.0)), 2) if info.get("ma50") is not None else None,
+            "price": round(price_val, 2) if price_val is not None else None,
+            "rsi_14": round(rsi_val, 2) if rsi_val is not None else None,
+            "ma50": round(ma50_val, 2) if ma50_val is not None else None,
             "risk_score": int(info["risk_score"]) if info.get("risk_score") is not None else None,
             "verdict": info.get("verdict"),
             "news_snippet": news_raw[:300] if news_raw else "",
@@ -334,16 +390,17 @@ def _build_portfolio_payload(
     }
 
 
-def _portfolio_fallback(payload: dict) -> dict:
+def _portfolio_fallback(payload: dict, benchmark: str = "SPY") -> dict:
     """Deterministic, metric-grounded fallback when Gemini API is unavailable."""
     m = payload["portfolio_metrics"]
     weights = payload["normalized_weights_pct"]
     corr = payload["correlations"]
     per_ticker = payload["per_ticker"]
+    bench_symbol = (benchmark or m.get("benchmark") or "SPY").strip() or "SPY"
 
     max_weight_ticker = max(weights, key=weights.get) if weights else None
     max_weight_val = weights[max_weight_ticker] if max_weight_ticker else 0.0
-    beta = m.get("beta_vs_spy")
+    beta = _finite_float_or_none(m.get("beta", m.get("beta_vs_spy")))
     vol = m.get("annualized_vol_pct", 0.0)
 
     if len(weights) <= 1 or max_weight_val >= 50.0:
@@ -359,7 +416,7 @@ def _portfolio_fallback(payload: dict) -> dict:
     exec_summary = (
         f"The portfolio posts a Sharpe ratio of {m['sharpe_ratio']:.2f} and Sortino ratio of "
         f"{m['sortino_ratio']:.2f} over {m['trading_days']} trading days. "
-        f"Market sensitivity (Beta vs SPY) is {beta_str}, with a historical max drawdown of "
+        f"Market sensitivity (Beta vs {bench_symbol}) is {beta_str}, with a historical max drawdown of "
         f"{m['max_drawdown_pct']:.2f}% and a 95% daily VaR of {m['var_95_pct']:.2f}%."
     )
 
@@ -379,7 +436,7 @@ def _portfolio_fallback(payload: dict) -> dict:
 
     key_risks = [
         f"Peak-to-trough max drawdown reached {m['max_drawdown_pct']:.2f}% with 95% daily VaR at {m['var_95_pct']:.2f}%.",
-        f"Annualized volatility stands at {m['annualized_vol_pct']:.2f}% (Beta vs SPY: {beta_str}).",
+        f"Annualized volatility stands at {m['annualized_vol_pct']:.2f}% (Beta vs {bench_symbol}: {beta_str}).",
     ]
     if max_weight_ticker and max_weight_val >= 40.0:
         key_risks.append(
@@ -393,13 +450,16 @@ def _portfolio_fallback(payload: dict) -> dict:
     ticker_commentary = {}
     for ticker, info in per_ticker.items():
         w = info.get("weight_pct", 0.0)
-        rsi = info.get("rsi_14")
-        price = info.get("price")
-        ma50 = info.get("ma50")
-        trend = "above MA50" if (price is not None and ma50 and price >= ma50) else "below MA50"
+        rsi = _finite_float_or_none(info.get("rsi_14"))
+        price = _finite_float_or_none(info.get("price"))
+        ma50 = _finite_float_or_none(info.get("ma50"))
+        if price is not None and ma50 is not None and ma50 > 0:
+            trend_str = "trading above MA50" if price >= ma50 else "trading below MA50"
+        else:
+            trend_str = "MA50 N/A"
         rsi_str = f"RSI {rsi:.2f}" if rsi is not None else "RSI N/A"
         ticker_commentary[ticker] = (
-            f"Allocated at {w:.2f}% weight; trading {trend} with {rsi_str}."
+            f"Allocated at {w:.2f}% weight; {trend_str} with {rsi_str}."
         )
 
     return {
@@ -412,14 +472,18 @@ def _portfolio_fallback(payload: dict) -> dict:
     }
 
 
-def _validate_portfolio_response(result: dict, payload: dict) -> dict | None:
+def _validate_portfolio_response(
+    result: dict,
+    payload: dict,
+    benchmark: str = "SPY",
+) -> dict | None:
     """Validate and normalize structured JSON returned by Gemini."""
     if not isinstance(result, dict) or "error" in result:
         return None
     if not result.get("executive_summary") and not result.get("portfolio_verdict"):
         return None
 
-    fallback_data = _portfolio_fallback(payload)
+    fallback_data = _portfolio_fallback(payload, benchmark=benchmark)
 
     verdict = str(result.get("portfolio_verdict") or "").strip().upper()
     if verdict not in _PORTFOLIO_VERDICTS:
@@ -480,6 +544,7 @@ def run_portfolio_analysis(
     portfolio_metrics: dict,
     correlation_matrix=None,
     ticker_data: dict[str, dict] | None = None,
+    benchmark: str = "SPY",
 ) -> dict:
     """Run grounded comparative portfolio synthesis using quant_engine outputs."""
     if not portfolio_metrics:
@@ -492,7 +557,12 @@ def run_portfolio_analysis(
             "fallback": True,
         }
 
-    payload = _build_portfolio_payload(portfolio_metrics, correlation_matrix, ticker_data)
+    payload = _build_portfolio_payload(
+        portfolio_metrics,
+        correlation_matrix,
+        ticker_data,
+        benchmark=benchmark,
+    )
     prompt = f"""
 Analyze the following portfolio using ONLY the exact numbers in the JSON payload below.
 Return ONLY valid JSON — no markdown, no extra text.
@@ -520,11 +590,11 @@ REQUIRED OUTPUT SCHEMA:
         system_instruction=_PORTFOLIO_SYSTEM_INSTRUCTION,
         model=_MODEL_MAIN,
     )
-    validated = _validate_portfolio_response(raw_result, payload)
+    validated = _validate_portfolio_response(raw_result, payload, benchmark=benchmark)
     if validated is not None:
         return validated
 
-    return _portfolio_fallback(payload)
+    return _portfolio_fallback(payload, benchmark=benchmark)
 
 
 if __name__ == "__main__":

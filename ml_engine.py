@@ -275,11 +275,19 @@ def fit_hmm_regimes(
     regime_labels = [CANONICAL_LABELS[int(rid)] for rid in regime_ids]
 
     regimes_df = features.copy()
+    regimes_df["is_warmup"] = False
+    regimes_df.iloc[:init_train, regimes_df.columns.get_loc("is_warmup")] = True
     regimes_df["regime_id"] = regime_ids
     regimes_df["regime_label"] = regime_labels
     regimes_df["p_low_vol"] = causal_probs[:, 0]
     regimes_df["p_normal"] = causal_probs[:, 1]
     regimes_df["p_stress"] = causal_probs[:, 2]
+
+    # Exclude in-sample warmup bars [0, init_train) so zero in-sample probabilities leak
+    warmup_mask = regimes_df["is_warmup"]
+    regimes_df.loc[warmup_mask, ["p_low_vol", "p_normal", "p_stress"]] = np.nan
+    regimes_df.loc[warmup_mask, "regime_id"] = -1
+    regimes_df.loc[warmup_mask, "regime_label"] = "Warmup"
 
     # Reorder the latest fitted transition matrix into canonical order
     ordered_transmat = latest_model.transmat_[np.ix_(latest_order, latest_order)]
@@ -289,13 +297,15 @@ def fit_hmm_regimes(
         columns=ORDERED_REGIME_LABELS,
     )
 
-    # Per-regime summary statistics
+    # Per-regime summary statistics computed strictly over out-of-sample bars
+    oos_mask = ~warmup_mask
+    n_oos = int(oos_mask.sum())
     model_vols_ordered = _state_annualized_vols(latest_model)[latest_order]
     stats_rows: list[dict[str, Any]] = []
     for rid, label in CANONICAL_LABELS.items():
-        mask = regimes_df["regime_id"] == rid
+        mask = oos_mask & (regimes_df["regime_id"] == rid)
         count = int(mask.sum())
-        occupancy_pct = (count / n_obs) * 100.0 if n_obs > 0 else 0.0
+        occupancy_pct = (count / n_oos) * 100.0 if n_oos > 0 else 0.0
         if count > 0:
             sub_rets = regimes_df.loc[mask, "log_return"]
             mean_ret = float(sub_rets.mean() * TRADING_DAYS_PER_YEAR)
@@ -321,14 +331,17 @@ def fit_hmm_regimes(
         )
     regime_stats = pd.DataFrame(stats_rows)
 
-    # Walk-forward validation metrics
+    # Walk-forward validation metrics computed strictly over out-of-sample bars
     oos_total_ll = float(np.sum(oos_step_lls)) if oos_step_lls else 0.0
     oos_mean_ll = float(np.mean(oos_step_lls)) if oos_step_lls else 0.0
+    oos_regime_ids = regime_ids[init_train:]
     persistence = (
-        float(np.mean(regime_ids[1:] == regime_ids[:-1])) if len(regime_ids) > 1 else 1.0
+        float(np.mean(oos_regime_ids[1:] == oos_regime_ids[:-1]))
+        if len(oos_regime_ids) > 1
+        else 1.0
     )
     mean_diag_trans = float(np.mean(np.diag(ordered_transmat)))
-    avg_duration = _compute_avg_regime_duration(regime_ids)
+    avg_duration = _compute_avg_regime_duration(oos_regime_ids)
 
     validation_metrics = {
         "oos_log_likelihood": oos_total_ll,
@@ -475,16 +488,16 @@ def forecast_volatility_mlp(
     supervised_df = supervised_df.dropna(subset=["target_vol"])
 
     n_sup = len(supervised_df)
-    if n_sup < MIN_VOL_MLP_OBSERVATIONS:
+    min_sup = 25 + horizon + 5
+    if n_sup < min_sup:
         raise ValueError(
-            f"Need at least {MIN_VOL_MLP_OBSERVATIONS} supervised observations after feature "
-            f"warmup (got {n_sup})."
+            f"Need at least {min_sup} supervised observations after feature "
+            f"warmup for horizon={horizon} (got {n_sup})."
         )
 
-    split_idx = int(n_sup * train_fraction)
-    split_idx = max(30 + horizon, min(split_idx, n_sup - 5))
+    split_idx = min(max(25 + horizon, int(n_sup * train_fraction)), n_sup - 5)
     # Purge `horizon` rows at the boundary so no training target overlaps test returns
-    train_end = max(25, split_idx - horizon)
+    train_end = split_idx - horizon
 
     train_df = supervised_df.iloc[:train_end]
     test_df = supervised_df.iloc[split_idx:]

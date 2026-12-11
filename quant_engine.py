@@ -57,10 +57,21 @@ def _extract_close_prices(prices_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _normalize_date_index(obj: pd.Series | pd.DataFrame) -> pd.Series | pd.DataFrame:
-
     out = obj.copy()
-    if isinstance(out.index, pd.DatetimeIndex) and out.index.tz is not None:
-        out.index = out.index.tz_localize(None)
+    if isinstance(out.index, pd.DatetimeIndex):
+        idx = out.index
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        out.index = idx.normalize()
+    elif len(out.index) > 0 and not pd.api.types.is_numeric_dtype(out.index):
+        parsed = pd.to_datetime(out.index, errors="coerce")
+        if isinstance(parsed, pd.DatetimeIndex):
+            if parsed.tz is not None:
+                parsed = parsed.tz_localize(None)
+            out.index = parsed.normalize()
+            out = out.loc[pd.notna(out.index)]
+    if out.index.has_duplicates:
+        out = out[~out.index.duplicated(keep="last")]
     return out
 
 
@@ -72,7 +83,7 @@ def _normalize_calendar_index(obj: pd.Series | pd.DataFrame) -> pd.Series | pd.D
         if idx.tz is not None:
             idx = idx.tz_localize(None)
         out.index = idx.normalize()
-    elif len(out.index) > 0:
+    elif len(out.index) > 0 and not pd.api.types.is_numeric_dtype(out.index):
         parsed = pd.to_datetime(out.index, errors="coerce")
         if isinstance(parsed, pd.DatetimeIndex):
             if parsed.tz is not None:
@@ -308,17 +319,18 @@ def normalize_weights(
 
 
 def compute_returns(prices_df: pd.DataFrame) -> pd.DataFrame:
-    
     close_df = _extract_close_prices(prices_df)
     if close_df.empty:
         return pd.DataFrame()
 
-    close_df = _normalize_date_index(close_df)
+    close_df = _normalize_calendar_index(close_df)
+    close_df = close_df.apply(pd.to_numeric, errors="coerce")
+    close_df = close_df.where(np.isfinite(close_df) & (close_df > 0.0))
     aligned = close_df.sort_index().dropna(how="any")
     if len(aligned) < 2:
         return pd.DataFrame(columns=aligned.columns)
 
-    returns = aligned.pct_change().dropna(how="any")
+    returns = aligned.pct_change().replace([np.inf, -np.inf], np.nan).dropna(how="any")
     return returns
 
 
@@ -341,7 +353,8 @@ def compute_portfolio_metrics(
         raise ValueError("returns_df is empty.")
 
     effective_rf = float(risk_free_rate if risk_free_rate is not None else rf_rate)
-    clean_returns = _normalize_date_index(returns_df).dropna(how="any")
+    clean_returns = _normalize_calendar_index(returns_df)
+    clean_returns = clean_returns.replace([np.inf, -np.inf], np.nan).dropna(how="any")
     if clean_returns.empty:
         raise ValueError("returns_df has no valid rows after dropping NaNs.")
 
@@ -365,30 +378,33 @@ def compute_portfolio_metrics(
         else None
     )
 
-    cum_wealth = (1.0 + port_returns).cumprod()
+    cum_wealth = (1.0 + port_returns).clip(lower=0.0).cumprod()
     cumulative_returns = cum_wealth - 1.0
 
-   
     total_wealth = float(cum_wealth.iloc[-1])
-    if n_days > 0 and total_wealth > 0:
-        annualized_return = float(total_wealth ** (TRADING_DAYS_PER_YEAR / n_days) - 1.0)
+    if n_days > 0:
+        if total_wealth > 0:
+            annualized_return = float(total_wealth ** (TRADING_DAYS_PER_YEAR / n_days) - 1.0)
+        else:
+            annualized_return = -1.0
     else:
         annualized_return = 0.0
 
-   
+    arithmetic_annualized_return = (
+        float(port_returns.mean() * TRADING_DAYS_PER_YEAR) if n_days > 0 else 0.0
+    )
+
     if n_days > 1:
         annualized_vol = float(port_returns.std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR))
     else:
         annualized_vol = 0.0
 
-   
     sharpe_ratio = (
-        float((annualized_return - effective_rf) / annualized_vol)
+        float((arithmetic_annualized_return - effective_rf) / annualized_vol)
         if annualized_vol > 0
         else 0.0
     )
 
-   
     daily_rf = effective_rf / TRADING_DAYS_PER_YEAR
     downside_diff = np.minimum(port_returns.to_numpy(dtype=float) - daily_rf, 0.0)
     downside_dev = float(np.sqrt(np.mean(downside_diff ** 2)) * np.sqrt(TRADING_DAYS_PER_YEAR))
@@ -398,20 +414,18 @@ def compute_portfolio_metrics(
         else 0.0
     )
 
-   
     running_max = cum_wealth.cummax()
-    drawdown_series = (cum_wealth / running_max) - 1.0
+    drawdown_vals = np.where(running_max > 0.0, (cum_wealth / running_max) - 1.0, -1.0)
+    drawdown_series = pd.Series(drawdown_vals, index=cum_wealth.index, name=cum_wealth.name)
     trough_date = drawdown_series.idxmin()
     max_drawdown = float(drawdown_series.loc[trough_date])
     peak_date = cum_wealth.loc[:trough_date].idxmax()
 
-    
     port_vals_all = port_returns.to_numpy(dtype=float)
     var_95 = float(np.percentile(port_vals_all, 5))
     tail_losses = port_vals_all[port_vals_all <= var_95]
     cvar_95 = float(np.mean(tail_losses)) if len(tail_losses) > 0 else var_95
 
-   
     beta = None
     benchmark_cumulative_returns = None
     if benchmark_returns is not None:
@@ -423,7 +437,8 @@ def compute_portfolio_metrics(
         else:
             bench_series = benchmark_returns
 
-        bench_series = _normalize_date_index(bench_series).dropna()
+        bench_series = _normalize_calendar_index(pd.to_numeric(bench_series, errors="coerce")).dropna()
+        bench_series = bench_series[np.isfinite(bench_series)]
         if not bench_series.empty:
             aligned = pd.concat(
                 [port_returns.rename("port"), bench_series.rename("bench")],
@@ -437,10 +452,17 @@ def compute_portfolio_metrics(
                 if bench_var > 0:
                     cov = float(np.cov(port_vals, bench_vals, ddof=1)[0, 1])
                     beta = float(cov / bench_var)
-                benchmark_cumulative_returns = (1.0 + aligned["bench"]).cumprod() - 1.0
+
+                # Compound benchmark over its full native trading calendar from aligned start onward
+                bench_native = bench_series.loc[bench_series.index >= aligned.index.min()]
+                bench_native_cum = (1.0 + bench_native).clip(lower=0.0).cumprod() - 1.0
+                benchmark_cumulative_returns = (
+                    bench_native_cum.reindex(port_returns.index).ffill().fillna(0.0)
+                )
 
     return {
         "annualized_return": annualized_return,
+        "arithmetic_annualized_return": arithmetic_annualized_return,
         "annualized_vol": annualized_vol,
         "sharpe_ratio": sharpe_ratio,
         "sortino_ratio": sortino_ratio,
@@ -463,11 +485,11 @@ def compute_portfolio_metrics(
 
 
 def _clean_returns_df(returns_df: pd.DataFrame, min_rows: int = 2) -> pd.DataFrame:
-    """Normalize index, sort chronologically, drop NaNs, and validate shape."""
+    """Normalize index, sort chronologically, drop NaNs/infs, and validate shape."""
     if returns_df.empty:
         raise ValueError("returns_df is empty.")
 
-    clean = _normalize_date_index(returns_df).sort_index().dropna(how="any")
+    clean = _normalize_calendar_index(returns_df).replace([np.inf, -np.inf], np.nan).dropna(how="any")
     if len(clean) < min_rows or clean.shape[1] < 1:
         raise ValueError(
             f"returns_df must have at least {min_rows} valid rows and 1 asset column."
@@ -519,6 +541,18 @@ def _clean_slsqp_weights(weights: np.ndarray) -> np.ndarray:
     if total <= 0 or not np.isfinite(total):
         return np.full(len(clipped), 1.0 / len(clipped), dtype=float)
     return clipped / total
+
+
+def _compute_cagr_for_weights(clean_returns: pd.DataFrame, weights: np.ndarray) -> float:
+    """Compute geometric CAGR for a weight vector over clean_returns."""
+    port_rets = clean_returns.to_numpy(dtype=float) @ weights
+    n_days = len(port_rets)
+    if n_days == 0:
+        return 0.0
+    wealth = float(np.prod(np.maximum(1.0 + port_rets, 0.0)))
+    if wealth > 0.0:
+        return float(wealth ** (TRADING_DAYS_PER_YEAR / n_days) - 1.0)
+    return -1.0
 
 
 def _portfolio_stats(
@@ -691,12 +725,14 @@ def optimize_portfolio(
         "max_sharpe": {
             "weights": {a: float(w) for a, w in zip(assets, max_sharpe_w)},
             "return": max_ret_s,
+            "cagr": _compute_cagr_for_weights(clean, max_sharpe_w),
             "volatility": max_vol_s,
             "sharpe": max_sharpe_s,
         },
         "min_volatility": {
             "weights": {a: float(w) for a, w in zip(assets, min_vol_w)},
             "return": min_ret,
+            "cagr": _compute_cagr_for_weights(clean, min_vol_w),
             "volatility": min_vol,
             "sharpe": min_sharpe,
         },

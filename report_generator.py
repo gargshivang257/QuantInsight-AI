@@ -127,7 +127,18 @@ def _prepare_tearsheet_context(
         {
             "metric": "Annualized Return (CAGR)",
             "value": _fmt_pct(portfolio_metrics.get("annualized_return"), signed=True),
-            "notes": f"{trading_days} trading days",
+            "notes": f"{trading_days} trading days (geometric)",
+        },
+        {
+            "metric": "Arithmetic Ann. Return",
+            "value": _fmt_pct(
+                portfolio_metrics.get(
+                    "arithmetic_annualized_return",
+                    portfolio_metrics.get("annualized_return"),
+                ),
+                signed=True,
+            ),
+            "notes": "Mean daily return × 252 (Sharpe basis)",
         },
         {
             "metric": "Annualized Volatility",
@@ -137,7 +148,7 @@ def _prepare_tearsheet_context(
         {
             "metric": "Sharpe Ratio",
             "value": _fmt_num(portfolio_metrics.get("sharpe_ratio")),
-            "notes": f"Rf = {_fmt_pct(rf_val)}",
+            "notes": f"Arith. mean, Rf = {_fmt_pct(rf_val)}",
         },
         {
             "metric": "Sortino Ratio",
@@ -228,19 +239,28 @@ def _prepare_tearsheet_context(
             "summary": [
                 {
                     "portfolio": "Current Portfolio",
-                    "return": _fmt_pct(portfolio_metrics.get("annualized_return"), signed=True),
+                    "return": _fmt_pct(
+                        portfolio_metrics.get(
+                            "arithmetic_annualized_return",
+                            portfolio_metrics.get("annualized_return"),
+                        ),
+                        signed=True,
+                    ),
+                    "cagr": _fmt_pct(portfolio_metrics.get("annualized_return"), signed=True),
                     "vol": _fmt_pct(portfolio_metrics.get("annualized_vol")),
                     "sharpe": _fmt_num(portfolio_metrics.get("sharpe_ratio")),
                 },
                 {
                     "portfolio": "Max Sharpe",
                     "return": _fmt_pct(max_s.get("return"), signed=True),
+                    "cagr": _fmt_pct(max_s.get("cagr"), signed=True),
                     "vol": _fmt_pct(max_s.get("volatility")),
                     "sharpe": _fmt_num(max_s.get("sharpe")),
                 },
                 {
                     "portfolio": "Min Volatility",
                     "return": _fmt_pct(min_v.get("return"), signed=True),
+                    "cagr": _fmt_pct(min_v.get("cagr"), signed=True),
                     "vol": _fmt_pct(min_v.get("volatility")),
                     "sharpe": _fmt_num(min_v.get("sharpe")),
                 },
@@ -351,6 +371,7 @@ def generate_tearsheet_html(
                 "<tr>"
                 f"<td>{esc(s['portfolio'])}</td>"
                 f"<td class='num'>{esc(s['return'])}</td>"
+                f"<td class='num'>{esc(s['cagr'])}</td>"
                 f"<td class='num'>{esc(s['vol'])}</td>"
                 f"<td class='num'><strong>{esc(s['sharpe'])}</strong></td>"
                 "</tr>"
@@ -374,7 +395,7 @@ def generate_tearsheet_html(
             "<div>"
             "<h3>Portfolio Profile Comparison</h3>"
             "<table><thead><tr><th>Portfolio</th><th class='num'>Ann. Return</th>"
-            "<th class='num'>Ann. Vol</th><th class='num'>Sharpe</th></tr></thead>"
+            "<th class='num'>CAGR</th><th class='num'>Ann. Vol</th><th class='num'>Sharpe</th></tr></thead>"
             f"<tbody>{stat_rows}</tbody></table>"
             "</div>"
             "<div>"
@@ -667,13 +688,13 @@ def generate_tearsheet_markdown(
             [
                 f"*Covariance Estimator: {cov_label}*",
                 "",
-                "| Portfolio | Ann. Return | Ann. Vol | Sharpe |",
-                "|---|---:|---:|---:|",
+                "| Portfolio | Ann. Return | CAGR | Ann. Vol | Sharpe |",
+                "|---|---:|---:|---:|---:|",
             ]
         )
         for s in opt["summary"]:
             lines.append(
-                f"| {s['portfolio']} | {s['return']} | {s['vol']} | {s['sharpe']} |"
+                f"| {s['portfolio']} | {s['return']} | {s['cagr']} | {s['vol']} | {s['sharpe']} |"
             )
         lines.extend(
             [

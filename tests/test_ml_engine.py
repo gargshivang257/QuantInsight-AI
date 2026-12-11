@@ -65,9 +65,16 @@ def test_canonical_regime_ordering_by_volatility():
     assert model_vols[0] <= model_vols[1] <= model_vols[2]
     assert emp_vols[0] <= emp_vols[1] <= emp_vols[2]
 
-    # Causal probability simplex and occupancy invariants
-    prob_sum = regimes[["p_low_vol", "p_normal", "p_stress"]].sum(axis=1)
+    # Warmup bars must have NaN probabilities; OOS bars satisfy probability simplex and occupancy invariants
+    warmup = regimes[regimes["is_warmup"]]
+    oos = regimes[~regimes["is_warmup"]]
+    assert len(warmup) == val["train_observations"]
+    assert len(oos) == val["oos_observations"]
+    assert warmup[["p_low_vol", "p_normal", "p_stress"]].isna().all().all()
+    assert (warmup["regime_id"] == -1).all()
+    prob_sum = oos[["p_low_vol", "p_normal", "p_stress"]].sum(axis=1)
     assert np.allclose(prob_sum.to_numpy(), 1.0, atol=1e-6)
+    assert stats["days"].sum() == val["oos_observations"]
     assert stats["occupancy_pct"].sum() == pytest.approx(100.0, abs=1e-6)
     assert np.isfinite(val["oos_log_likelihood"])
     assert val["oos_observations"] > 0
@@ -275,3 +282,52 @@ def test_forecast_volatility_mlp_chronological_split_and_zero_scaler_leakage():
     # Short series must raise ValueError cleanly
     with pytest.raises(ValueError, match="observations"):
         forecast_volatility_mlp(prices.iloc[:40])
+
+
+def test_hmm_warmup_excluded_from_backtest_and_oos_metrics():
+    prices = _make_regime_switching_prices(seed=42)
+    res = fit_hmm_regimes(prices, vol_window=10, seed=42)
+    regimes = res["regimes"]
+    init_train = res["validation_metrics"]["train_observations"]
+
+    assert regimes["is_warmup"].iloc[:init_train].all()
+    assert (~regimes["is_warmup"].iloc[init_train:]).all()
+    assert regimes["p_stress"].iloc[:init_train].isna().all()
+    assert regimes["p_stress"].iloc[init_train:].notna().all()
+
+    # Even if an aggressive SMA strategy trades during warmup, NaN p_stress prevents in-sample filtering
+    bt = run_strategy_backtest(
+        prices.loc[regimes.index],
+        strategy="SMA Crossover",
+        fast_window=3,
+        slow_window=8,
+        regime_stress_prob=regimes["p_stress"],
+        stress_threshold=0.0,  # Any non-NaN stress > 0 would exit to cash
+    )
+    warmup_dates = regimes.index[:init_train]
+    pd.testing.assert_series_equal(
+        bt["position"].loc[warmup_dates],
+        bt["unfiltered_position"].loc[warmup_dates],
+    )
+
+
+def test_forecast_volatility_mlp_purge_gap_and_short_series_guard():
+    prices = _make_regime_switching_prices(seed=42)
+
+    # Large horizon on moderately short history violates n_sup >= 25 + horizon + 5
+    with pytest.raises(ValueError, match="supervised observations"):
+        forecast_volatility_mlp(prices.iloc[:150], horizon=40, train_fraction=0.75, seed=42)
+
+    # Boundary-valid run with large horizon preserves exact purge gap and >=5 test samples
+    res = forecast_volatility_mlp(prices.iloc[:240], horizon=20, train_fraction=0.5, seed=42)
+    assert res["train_observations"] >= 25
+    assert res["test_observations"] >= 5
+    assert len(res["predictions"]) == res["test_observations"]
+
+    # Verify purge gap between last training date and first test date is at least `horizon` bars
+    hmm_res = fit_hmm_regimes(prices.iloc[:240], vol_window=10, seed=42)
+    oos_dates = hmm_res["regimes"].index[~hmm_res["regimes"]["is_warmup"]]
+    first_test_date = res["predictions"].index[0]
+    first_test_pos = oos_dates.get_loc(first_test_date)
+    # At least 25 training samples + 20-day purge gap before first test date
+    assert first_test_pos >= 25 + 20

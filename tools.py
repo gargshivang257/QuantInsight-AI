@@ -6,6 +6,7 @@ import streamlit as st
 import yfinance as yf
 from textblob import TextBlob
 
+from backtest_engine import compute_rsi_wilder
 from quant_engine import (
     BENCHMARK_OPTIONS,
     get_default_risk_free_rate,
@@ -25,50 +26,78 @@ __all__ = [
 ]
 
 
+class _CacheMissSignal(Exception):
+    """Internal signal so @st.cache_data does not cache empty or error responses."""
+
+
+def _normalize_ticker(ticker: str) -> str:
+    return (ticker or "").strip().upper()
+
+
 @st.cache_data(ttl=300, show_spinner=False)
+def _get_stock_metrics_cached(symbol: str) -> dict:
+    stock = yf.Ticker(symbol)
+    df = stock.history(period="6mo")
+
+    if df is None or df.empty or "Close" not in df.columns:
+        raise _CacheMissSignal("Invalid ticker or no data")
+
+    close = pd.to_numeric(df["Close"], errors="coerce").dropna()
+    if close.empty:
+        raise _CacheMissSignal("Invalid ticker or no data")
+
+    current_price = float(round(close.iloc[-1], 2))
+
+    # MA-50
+    ma50_raw = close.rolling(window=50, min_periods=50).mean().iloc[-1]
+    ma50 = float(round(ma50_raw, 2)) if pd.notna(ma50_raw) else None
+
+    # Wilder RSI-14 with zero-loss guard (100.0 on monotonic-up, 50.0 on flat)
+    rsi_raw = compute_rsi_wilder(close, period=14).iloc[-1]
+    latest_rsi = float(round(rsi_raw, 2)) if pd.notna(rsi_raw) else None
+
+    return {
+        "price": current_price,
+        "rsi":   latest_rsi,
+        "ma50":  ma50,
+    }
+
+
 def get_stock_metrics(ticker: str) -> dict:
+    symbol = _normalize_ticker(ticker)
+    if not symbol:
+        return {"error": "Invalid ticker or no data"}
     try:
-        stock = yf.Ticker(ticker)
-        df = stock.history(period="6mo")
-
-        if df.empty:
-            return {"error": "Invalid ticker or no data"}
-
-        current_price = float(round(df["Close"].iloc[-1], 2))
-
-        # MA-50
-        df["MA50"] = df["Close"].rolling(window=50).mean()
-        ma50 = float(round(df["MA50"].iloc[-1], 2))
-
-        delta = df["Close"].diff()
-        gain = delta.clip(lower=0)          
-        loss = (-delta).clip(lower=0)
-
-        avg_gain = gain.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
-        avg_loss = loss.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
-
-        rs = avg_gain / avg_loss.replace(0, float("nan"))
-        rsi = 100 - (100 / (1 + rs))
-        latest_rsi = float(round(rsi.iloc[-1], 2))
-
-        return {
-            "price": current_price,
-            "rsi":   latest_rsi,
-            "ma50":  ma50,
-        }
-
+        return _get_stock_metrics_cached(symbol)
+    except _CacheMissSignal as e:
+        return {"error": str(e)}
     except Exception as e:  # noqa: BLE001 — resilient yfinance fetch boundary
         return {"error": str(e)}
 
 
+get_stock_metrics.clear = _get_stock_metrics_cached.clear  # type: ignore[attr-defined]
+
+
 @st.cache_data(ttl=300, show_spinner=False)
+def _get_stock_history_cached(symbol: str, period: str = "3mo") -> pd.DataFrame:
+    stock = yf.Ticker(symbol)
+    df = stock.history(period=period)
+    if df is None or df.empty:
+        raise _CacheMissSignal("Empty stock history")
+    return df
+
+
 def get_stock_history(ticker: str, period: str = "3mo") -> pd.DataFrame:
-    
-    try:
-        stock = yf.Ticker(ticker)
-        return stock.history(period=period)
-    except Exception:  # noqa: BLE001 — resilient yfinance fetch boundary
+    symbol = _normalize_ticker(ticker)
+    if not symbol:
         return pd.DataFrame()
+    try:
+        return _get_stock_history_cached(symbol, period=period)
+    except (_CacheMissSignal, Exception):  # noqa: BLE001 — resilient yfinance fetch boundary
+        return pd.DataFrame()
+
+
+get_stock_history.clear = _get_stock_history_cached.clear  # type: ignore[attr-defined]
 
 
 def get_benchmark_history(benchmark: str = "SPY", period: str = "3mo") -> pd.DataFrame:
@@ -191,14 +220,20 @@ def _parse_rss_xml(xml_content: bytes | str, limit: int = 5, default_publisher: 
 
 def _fetch_rss_news(ticker: str, limit: int = 5) -> list[dict[str, str]]:
     """Fallback RSS news fetcher (Yahoo Finance RSS, then Google News RSS)."""
-    sym = requests.utils.quote(ticker.strip().upper())
+    upper = _normalize_ticker(ticker)
+    sym = requests.utils.quote(upper)
+    is_india = upper.endswith((".NS", ".BO")) or upper in {"^NSEI", "^BSESN"}
+    hl = "en-IN" if is_india else "en-US"
+    gl = "IN" if is_india else "US"
+    ceid = "IN:en" if is_india else "US:en"
+
     feeds = [
         (
-            f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={sym}&region=US&lang=en-US",
+            f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={sym}&region={gl}&lang={hl}",
             "Yahoo Finance",
         ),
         (
-            f"https://news.google.com/rss/search?q={requests.utils.quote(ticker + ' stock')}&hl=en-US&gl=US&ceid=US:en",
+            f"https://news.google.com/rss/search?q={requests.utils.quote(upper + ' stock')}&hl={hl}&gl={gl}&ceid={ceid}",
             "Google News",
         ),
     ]
@@ -213,30 +248,61 @@ def _fetch_rss_news(ticker: str, limit: int = 5) -> list[dict[str, str]]:
             if items:
                 return items
         except Exception as e:  # noqa: BLE001 — resilient RSS fallback boundary
-            print(f"[_fetch_rss_news] Error for {ticker} ({default_pub}): {e}")
+            print(f"[_fetch_rss_news] Error for {upper} ({default_pub}): {e}")
 
     return []
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_news_items(ticker: str, limit: int = 5) -> list[dict[str, str]]:
-    """Fetch up to `limit` clean headlines (title, publisher, url) via yfinance -> RSS fallback."""
+def _get_news_items_cached(symbol: str, limit: int = 5) -> list[dict[str, str]]:
     try:
-        raw = yf.Ticker(ticker).news or []
+        raw = yf.Ticker(symbol).news or []
         items = _parse_yfinance_news(raw, limit=limit)
         if items:
             return items
     except Exception as e:  # noqa: BLE001 — resilient news fetch boundary
-        print(f"[get_news_items] yfinance error for {ticker}: {e}")
+        print(f"[get_news_items] yfinance error for {symbol}: {e}")
 
-    return _fetch_rss_news(ticker, limit=limit)
+    items = _fetch_rss_news(symbol, limit=limit)
+    if not items:
+        raise _CacheMissSignal("No news items found")
+    return items
+
+
+def get_news_items(ticker: str, limit: int = 5) -> list[dict[str, str]]:
+    """Fetch up to `limit` clean headlines (title, publisher, url) via yfinance -> RSS fallback."""
+    symbol = _normalize_ticker(ticker)
+    if not symbol:
+        return []
+    try:
+        return _get_news_items_cached(symbol, limit=limit)
+    except (_CacheMissSignal, Exception):  # noqa: BLE001 — resilient news fetch boundary
+        return []
+
+
+get_news_items.clear = _get_news_items_cached.clear  # type: ignore[attr-defined]
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
+def _get_news_cached(symbol: str) -> str:
+    items = get_news_items(symbol, limit=5)
+    if not items:
+        raise _CacheMissSignal("No news items found")
+    headlines = [item["title"].rstrip(". ").strip() for item in items if item.get("title")]
+    if not headlines:
+        raise _CacheMissSignal("No valid headlines found")
+    return ". ".join(headlines) + "."
+
+
 def get_news(ticker: str) -> str:
     """Return a clean headline summary string for AI sentiment & prompt grounding."""
-    items = get_news_items(ticker, limit=5)
-    if not items:
+    symbol = _normalize_ticker(ticker)
+    if not symbol:
         return ""
-    headlines = [item["title"].rstrip(". ").strip() for item in items if item.get("title")]
-    return ". ".join(headlines) + ("." if headlines else "")
+    try:
+        return _get_news_cached(symbol)
+    except (_CacheMissSignal, Exception):  # noqa: BLE001 — resilient news fetch boundary
+        return ""
+
+
+get_news.clear = _get_news_cached.clear  # type: ignore[attr-defined]
