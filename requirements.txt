@@ -11,4 +11,5 @@ python-dotenv==1.2.2
 pytz==2026.1.post1
 scipy==1.17.1
 scikit-learn==1.10.0
+hmmlearn>=0.3.2
 # trigger rebuild 

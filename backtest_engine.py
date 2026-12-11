@@ -193,6 +193,50 @@ def _extract_trade_log(
     return pd.DataFrame(trades, columns=columns)
 
 
+def _align_stress_series(
+    regime_stress_prob: pd.Series,
+    target_index: pd.Index,
+) -> pd.Series:
+    """Align causal stress probability series to close index with tz-naive timestamps."""
+    if not isinstance(regime_stress_prob, pd.Series):
+        raise TypeError("regime_stress_prob must be a pandas Series or None.")
+    stress = pd.to_numeric(regime_stress_prob, errors="coerce").astype(float).copy()
+    if isinstance(stress.index, pd.DatetimeIndex) and stress.index.tz is not None:
+        stress.index = stress.index.tz_localize(None)
+    stress = stress.sort_index()
+    return stress.reindex(target_index)
+
+
+def _compute_backtest_leg(
+    close: pd.Series,
+    position: pd.Series,
+    daily_returns: pd.Series,
+    cost_rate: float,
+    initial_capital: float,
+    rf_rate: float,
+) -> tuple[pd.Series, pd.DataFrame, dict]:
+    """Compute equity curve, trade log, and metrics for a given shifted position series."""
+    turnover = position.diff().abs().fillna(position.abs())
+    strategy_net_returns = (position * daily_returns) - (turnover * cost_rate)
+    strategy_net_returns.iloc[0] = 0.0
+
+    equity = initial_capital * (1.0 + strategy_net_returns).cumprod()
+    trade_log = _extract_trade_log(close, position, cost_rate)
+    num_trades = len(trade_log)
+    win_rate_pct = (
+        float((trade_log["Return %"] > 0).mean() * 100.0) if num_trades > 0 else 0.0
+    )
+    metrics = _compute_metrics(
+        equity,
+        strategy_net_returns,
+        num_trades,
+        win_rate_pct,
+        initial_capital,
+        rf_rate,
+    )
+    return equity, trade_log, metrics
+
+
 def run_strategy_backtest(
     prices: pd.Series | pd.DataFrame,
     strategy: str = "SMA Crossover",
@@ -204,6 +248,8 @@ def run_strategy_backtest(
     transaction_cost_bps: float = 10.0,
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     rf_rate: float = DEFAULT_RF_RATE,
+    regime_stress_prob: pd.Series | None = None,
+    stress_threshold: float = 0.6,
 ) -> dict:
     """Run a vectorized long-only backtest with strict 1-day anti-lookahead shift.
 
@@ -218,15 +264,22 @@ def run_strategy_backtest(
         transaction_cost_bps: One-way transaction cost/slippage in basis points per turnover.
         initial_capital: Starting portfolio value (default $10,000).
         rf_rate: Annualized risk-free rate for Sharpe calculation.
+        regime_stress_prob: Optional causal stress-state probability Series (0..1). When provided,
+            moves position to cash (0.0) whenever ``shift(1)`` stress probability exceeds
+            ``stress_threshold``.
+        stress_threshold: Probability threshold in [0, 1] above which the regime filter exits
+            to cash (default 0.6).
 
     Returns:
         Dict with equity curves, strategy & buy-and-hold metrics, trade log DataFrame,
-        signals, and any data-length warning.
+        signals, regime filter comparison metrics, and any data-length warning.
     """
     if transaction_cost_bps < 0:
         raise ValueError("transaction_cost_bps cannot be negative.")
     if initial_capital <= 0:
         raise ValueError("initial_capital must be positive.")
+    if not 0.0 <= stress_threshold <= 1.0:
+        raise ValueError("stress_threshold must be between 0.0 and 1.0.")
 
     strategy_key = strategy.strip().lower()
     if strategy_key in ("sma", "sma crossover", "sma_crossover"):
@@ -267,6 +320,13 @@ def run_strategy_backtest(
             "trade_log": empty_log,
             "signal": signal,
             "position": signal,
+            "unfiltered_position": signal,
+            "unfiltered_equity": flat_eq.copy(),
+            "unfiltered_metrics": zero_metrics.copy(),
+            "regime_filter_active": regime_stress_prob is not None,
+            "unfiltered_max_drawdown": 0.0,
+            "filtered_max_drawdown": 0.0,
+            "drawdown_reduction_pct": 0.0,
             "warning": "Insufficient price history (need at least 2 trading days).",
         }
 
@@ -278,28 +338,51 @@ def run_strategy_backtest(
         )
 
     # Strict anti-lookahead rule: today's signal executes on tomorrow's return
-    position = signal.shift(1).fillna(0.0)
+    unfiltered_position = signal.shift(1).fillna(0.0)
     daily_returns = close.pct_change().fillna(0.0)
-
-    # Deduct transaction costs on position changes (turnover)
-    cost_rate = transaction_cost_bps / 10_000.0
-    turnover = position.diff().abs().fillna(position.abs())
-    strategy_net_returns = (position * daily_returns) - (turnover * cost_rate)
-    strategy_net_returns.iloc[0] = 0.0
     daily_returns.iloc[0] = 0.0
+    cost_rate = transaction_cost_bps / 10_000.0
 
-    strategy_equity = initial_capital * (1.0 + strategy_net_returns).cumprod()
+    unfiltered_equity, unfiltered_trade_log, unfiltered_metrics = _compute_backtest_leg(
+        close=close,
+        position=unfiltered_position,
+        daily_returns=daily_returns,
+        cost_rate=cost_rate,
+        initial_capital=initial_capital,
+        rf_rate=rf_rate,
+    )
+
+    if regime_stress_prob is not None:
+        aligned_stress = _align_stress_series(regime_stress_prob, close.index)
+        lagged_stress = aligned_stress.shift(1).fillna(0.0)
+        position = unfiltered_position.where(lagged_stress <= stress_threshold, 0.0)
+        strategy_equity, trade_log, strategy_metrics = _compute_backtest_leg(
+            close=close,
+            position=position,
+            daily_returns=daily_returns,
+            cost_rate=cost_rate,
+            initial_capital=initial_capital,
+            rf_rate=rf_rate,
+        )
+        regime_filter_active = True
+    else:
+        position = unfiltered_position
+        strategy_equity = unfiltered_equity
+        trade_log = unfiltered_trade_log
+        strategy_metrics = unfiltered_metrics
+        regime_filter_active = False
+
+    unfiltered_max_dd = float(unfiltered_metrics["max_drawdown_pct"])
+    filtered_max_dd = float(strategy_metrics["max_drawdown_pct"])
+    unfiltered_dd_abs = abs(unfiltered_max_dd)
+    filtered_dd_abs = abs(filtered_max_dd)
+    drawdown_reduction_pct = (
+        ((unfiltered_dd_abs - filtered_dd_abs) / unfiltered_dd_abs) * 100.0
+        if regime_filter_active and unfiltered_dd_abs > 1e-12
+        else 0.0
+    )
+
     buy_hold_equity = initial_capital * (1.0 + daily_returns).cumprod()
-
-    trade_log = _extract_trade_log(close, position, cost_rate)
-    num_trades = len(trade_log)
-    win_rate_pct = (
-        float((trade_log["Return %"] > 0).mean() * 100.0) if num_trades > 0 else 0.0
-    )
-
-    strategy_metrics = _compute_metrics(
-        strategy_equity, strategy_net_returns, num_trades, win_rate_pct, initial_capital, rf_rate
-    )
     bh_total_ret = (float(buy_hold_equity.iloc[-1]) / initial_capital - 1.0) * 100.0
     buy_hold_metrics = _compute_metrics(
         buy_hold_equity,
@@ -319,5 +402,15 @@ def run_strategy_backtest(
         "trade_log": trade_log,
         "signal": signal,
         "position": position,
+        "unfiltered_position": unfiltered_position,
+        "unfiltered_equity": unfiltered_equity,
+        "unfiltered_metrics": unfiltered_metrics,
+        "regime_filter_active": regime_filter_active,
+        "unfiltered_max_drawdown": unfiltered_max_dd,
+        "filtered_max_drawdown": filtered_max_dd,
+        "drawdown_reduction_pct": float(drawdown_reduction_pct),
         "warning": warning,
     }
+
+
+run_backtest = run_strategy_backtest

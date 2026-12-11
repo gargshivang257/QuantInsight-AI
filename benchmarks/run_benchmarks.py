@@ -34,6 +34,7 @@ logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.E
 
 import tools
 from backtest_engine import run_strategy_backtest
+from ml_engine import fit_hmm_regimes
 from quant_engine import (
     compare_covariance_oos_volatility,
     compute_portfolio_metrics,
@@ -105,6 +106,24 @@ def _generate_synthetic_5y_data(
         index=dates,
     )
     return prices_df, spy_prices, ohlcv_df
+
+
+def _generate_synthetic_regime_switching_prices(seed: int = 42) -> pd.Series:
+    """Generate deterministic 5-year regime-switching prices (Low-Vol, Normal, High-Vol Stress)."""
+    rng = np.random.default_rng(seed)
+    rets = np.concatenate(
+        [
+            rng.normal(0.0006, 0.005, 220),
+            rng.normal(0.0003, 0.012, 200),
+            rng.normal(-0.0040, 0.032, 130),
+            rng.normal(0.0006, 0.006, 220),
+            rng.normal(0.0003, 0.012, 200),
+            rng.normal(-0.0040, 0.035, 140),
+            rng.normal(0.0006, 0.006, 150),
+        ]
+    )
+    dates = pd.date_range("2021-01-04", periods=len(rets), freq="B")
+    return pd.Series(100.0 * np.cumprod(1.0 + rets), index=dates, name="REGIME_SYNTH")
 
 
 def _measure_iterations(fn: Any, iterations: int, warmup: int = 1) -> dict[str, float]:
@@ -253,6 +272,18 @@ def run_benchmarks(mode: str = "offline", iterations: int = DEFAULT_ITERATIONS) 
 
     lw_oos_comparison = compare_covariance_oos_volatility(returns_df)
 
+    regime_prices = _generate_synthetic_regime_switching_prices(seed=42)
+    hmm_res = fit_hmm_regimes(regime_prices, vol_window=10, seed=42)
+    hmm_bt_res = run_strategy_backtest(
+        regime_prices,
+        strategy="SMA Crossover",
+        fast_window=20,
+        slow_window=50,
+        transaction_cost_bps=10.0,
+        regime_stress_prob=hmm_res["regimes"]["p_stress"],
+        stress_threshold=0.6,
+    )
+
     if mode == "live":
         uncached_stats, cached_stats = _benchmark_data_retrieval_live(iterations=iterations)
     else:
@@ -278,7 +309,7 @@ def run_benchmarks(mode: str = "offline", iterations: int = DEFAULT_ITERATIONS) 
             "monte_carlo_1000_ms": mc_stats["p50"],
             "markowitz_solve_ms": markowitz_stats["p50"],
             "ledoit_wolf_oos_vol_diff": round(float(lw_oos_comparison["oos_vol_diff"]), 6),
-            "hmm_drawdown_reduction_pct": None,
+            "hmm_drawdown_reduction_pct": round(float(hmm_bt_res["drawdown_reduction_pct"]), 4),
             "mlp_vs_ewma_rmse_delta": None,
             "ai_grounding_pass_rate": None,
         },
